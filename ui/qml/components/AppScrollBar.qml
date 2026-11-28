@@ -15,17 +15,18 @@ import ".."
 ScrollBar {
     id: control
 
-    readonly property bool vertical: orientation === Qt.Vertical
+    // ScrollBar 自带 final 的 vertical，重名会让整个组件加载失败，这里换独立名字
+    readonly property bool isVertical: orientation === Qt.Vertical
 
-    implicitWidth: vertical ? 4 : 40
-    implicitHeight: vertical ? 40 : 4
+    implicitWidth: isVertical ? 4 : 40
+    implicitHeight: isVertical ? 40 : 4
     padding: 0
     policy: ScrollBar.AsNeeded
     minimumSize: 0.06
 
     contentItem: Rectangle {
-        implicitWidth: control.vertical ? 4 : 40
-        implicitHeight: control.vertical ? 40 : 4
+        implicitWidth: control.isVertical ? 4 : 40
+        implicitHeight: control.isVertical ? 40 : 4
         radius: Math.min(width, height) / 2
         color: Theme.withAlpha(Theme.textTertiary,
                               control.pressed ? 0.85 : (control.hovered ? 0.65 : 0.45))
