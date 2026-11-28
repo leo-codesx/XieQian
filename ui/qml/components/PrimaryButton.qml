@@ -1,10 +1,10 @@
 import QtQuick
-import QtQuick.Effects
 
 import ".."
 
 /*!
-    主按钮：品牌渐变、按下缩放回弹，支持 loading（禁用 + 指示器）与 disabled 态。
+    主按钮：品牌渐变、按下缩放到 0.96，支持 loading（禁用 + 指示器）与 disabled 态。
+    不再叠加投影滤镜，靠 1px 浅描边与纯色渐变本体保持层次。
 */
 Item {
     id: button
@@ -20,6 +20,8 @@ Item {
     opacity: enabled ? 1.0 : 0.45
     scale: mouse.pressed && enabled ? 0.96 : 1.0
 
+    // 禁用/loading 的整体变暗（1.0 ↔ 0.45）保留 NumberAnimation：跨度大，
+    // 请求快速失败会让 loading 中断，Animator 只在结束时写属性会造成可见跳变
     Behavior on opacity {
         NumberAnimation {
             duration: Theme.durationNormal
@@ -27,27 +29,11 @@ Item {
         }
     }
 
+    // 按压缩放（1.0 ↔ 0.96）：高频交互且跨度仅 4%，中断回弹误差不可见，交给渲染线程
     Behavior on scale {
-        SpringAnimation {
-            spring: 2.2
-            damping: 0.25
-        }
-    }
-
-    Rectangle {
-        id: bodyShadow
-
-        anchors.fill: parent
-        radius: Theme.radiusButton
-        gradient: Theme.primaryGradient
-        layer.enabled: true
-        layer.effect: MultiEffect {
-            shadowEnabled: true
-            shadowColor: Theme.withAlpha(Theme.primary, 0.30)
-            shadowBlur: 0.65
-            shadowVerticalOffset: 7
-            shadowHorizontalOffset: 0
-            autoPaddingEnabled: true
+        ScaleAnimator {
+            duration: Theme.durationFast
+            easing.type: Easing.OutCubic
         }
     }
 
@@ -67,8 +53,9 @@ Item {
         color: Theme.white
         opacity: mouse.containsMouse && button.enabled ? 0.10 : 0.0
 
+        // 悬停高光：跨度仅 0.10 alpha，中断跳变不可见
         Behavior on opacity {
-            NumberAnimation {
+            OpacityAnimator {
                 duration: Theme.durationFast
                 easing.type: Easing.OutCubic
             }
@@ -81,8 +68,9 @@ Item {
         color: Theme.black
         opacity: mouse.pressed ? 0.06 : 0.0
 
+        // 按压底色：跨度仅 0.06 alpha，中断跳变不可见
         Behavior on opacity {
-            NumberAnimation {
+            OpacityAnimator {
                 duration: Theme.durationFast
                 easing.type: Easing.OutCubic
             }

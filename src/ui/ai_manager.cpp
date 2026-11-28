@@ -1,9 +1,12 @@
 ﻿#include "ai_manager.h"
 
+#include <QBuffer>
 #include <QDebug>
 #include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
+#include <QImage>
+#include <QImageReader>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -11,6 +14,7 @@
 #include <QNetworkInformation>
 #include <QNetworkReply>
 #include <QNetworkRequest>
+#include <QPainter>
 #include <QRegularExpression>
 #include <QUrl>
 #include <QVariantMap>
@@ -25,7 +29,9 @@ constexpr qint64 kMaxImageBytes = 12LL * 1024 * 1024;
 
 // 文本任务与 OCR 都只使用用户在设置页配置的接口，应用内不存在任何内置密钥。
 constexpr const char *kDefaultBaseUrl = "https://api.deepseek.com";
-constexpr const char *kDefaultModel = "deepseek-flash";
+// DeepSeek 官方 API 的对话模型名是 deepseek-chat / deepseek-reasoner；
+// 用户只填 Key、模型留空时回落到 deepseek-chat，避免 400 Model Not Exist。
+constexpr const char *kDefaultModel = "deepseek-chat";
 
 QString categoryPrompt()
 {
@@ -148,6 +154,25 @@ QStringList pickBestResult(const QStringList &first, const QStringList &second,
     return best;
 }
 
+// 统一脱敏：诊断窗内容可一键复制，服务端回显、errorString、请求体里都可能
+// 夹带凭据。所有进入 diagnostic / 用户文案的文本都要先过这里。
+QString sanitizeSensitiveText(QString text)
+{
+    if (text.isEmpty()) {
+        return text;
+    }
+
+    static const QRegularExpression keyPattern(QStringLiteral("sk-[A-Za-z0-9_-]{4,}"));
+    static const QRegularExpression bearerPattern(
+        QStringLiteral("(?i)(bearer\\s+)[A-Za-z0-9._~+/=-]{8,}"));
+    static const QRegularExpression assignmentPattern(QStringLiteral(
+        "(?i)((?:api[-_]?key|access[-_]?token|secret|authorization)\\s*[:=]\\s*)[\"']?[^\\s\"',;]{8,}"));
+    text.replace(keyPattern, QStringLiteral("sk-***"));
+    text.replace(bearerPattern, QStringLiteral("\\1***"));
+    text.replace(assignmentPattern, QStringLiteral("\\1***"));
+    return text;
+}
+
 QString responseErrorMessage(const QByteArray &body)
 {
     const QJsonDocument document = QJsonDocument::fromJson(body);
@@ -164,6 +189,8 @@ QString responseErrorMessage(const QByteArray &body)
     if (message.isEmpty()) {
         message = root.value(QStringLiteral("message")).toString().trimmed();
     }
+    // 服务端文案可能回显请求头或凭据，先脱敏再进用户文案与诊断
+    message = sanitizeSensitiveText(message);
     if (message.size() > 160) {
         message = message.left(160) + QStringLiteral("…");
     }
@@ -208,6 +235,8 @@ QString errorKindName(AiErrorKind kind)
         return QStringLiteral("API_SERVER");
     case AiErrorKind::Parse:
         return QStringLiteral("API_PARSE");
+    case AiErrorKind::Cancelled:
+        return QStringLiteral("CANCELLED");
     case AiErrorKind::Other:
         break;
     }
@@ -233,7 +262,22 @@ AiManager::AiManager(QObject *parent)
     }
 }
 
-AiManager::~AiManager() = default;
+AiManager::~AiManager()
+{
+    // 退出 / 关窗时可能仍有在途请求。QNetworkAccessManager 是 network_ 成员，
+    // reply 又是它的子对象，销毁顺序上 reply 会晚于本函数执行；因此这里必须先
+    // 断开 reply → this 的连接，再 abort + deleteLater，保证 manager 开始销毁后
+    // 不会再有 finished 回调访问 this 的成员（activeReply_ / isRequesting_ 等）。
+    if (QNetworkReply *reply = activeReply_) {
+        activeReply_ = nullptr;
+        isRequesting_ = false;
+        userAborted_ = false;
+        disconnect(reply, nullptr, this, nullptr);
+        qInfo().noquote() << "[NET] in-flight request aborted during shutdown";
+        reply->abort();
+        reply->deleteLater();
+    }
+}
 
 QNetworkInformation *AiManager::networkInformation()
 {
@@ -289,9 +333,11 @@ QString AiManager::maskedBody(const QByteArray &body)
         return QString();
     }
 
-    QString text = QString::fromUtf8(body.left(512));
-    static const QRegularExpression keyPattern(QStringLiteral("sk-[A-Za-z0-9_-]{4,}"));
-    text.replace(keyPattern, QStringLiteral("sk-***"));
+    // 先整段脱敏再截断：截断点落在 token 中间时，旧的“先截断后匹配”会漏掩码
+    QString text = sanitizeSensitiveText(QString::fromUtf8(body));
+    if (text.size() > 512) {
+        text = text.left(512) + QStringLiteral("…");
+    }
     return text.trimmed();
 }
 
@@ -379,7 +425,7 @@ AiErrorInfo AiManager::classifyFailure(QNetworkReply *reply, const QUrl &url,
     detail << QStringLiteral("http=%1").arg(status);
     detail << QStringLiteral("elapsed=%1ms").arg(elapsedMs);
     detail << QStringLiteral("timeout=%1ms").arg(timeoutMs);
-    detail << QStringLiteral("error=%1").arg(reply->errorString());
+    detail << QStringLiteral("error=%1").arg(sanitizeSensitiveText(reply->errorString()));
     if (!serverDetail.isEmpty()) {
         detail << QStringLiteral("server=%1").arg(serverDetail);
     }
@@ -393,7 +439,15 @@ AiErrorInfo AiManager::classifyFailure(QNetworkReply *reply, const QUrl &url,
 
 void AiManager::setApiConfig(const QString &apiKey, const QString &baseUrl, const QString &model)
 {
-    apiKey_ = apiKey.trimmed();
+    // 用户常把密钥连 "Bearer " 前缀一起粘进来；这里统一剥掉并拒绝空白字符，
+    // 避免拼出 "Bearer Bearer sk-..." 这种必然 401 的请求头。
+    QString key = apiKey.trimmed();
+    if (key.startsWith(QStringLiteral("Bearer "), Qt::CaseInsensitive)) {
+        key = key.mid(static_cast<qsizetype>(QStringLiteral("Bearer ").size())).trimmed();
+    }
+    key.remove(QRegularExpression(QStringLiteral("\\s")));
+
+    apiKey_ = key;
     baseUrl_ = baseUrl.trimmed();
     model_ = model.trimmed();
 }
@@ -424,28 +478,35 @@ QString AiManager::endpointUrl() const
         base.prepend(QStringLiteral("https://"));
     }
 
-    while (base.endsWith(QLatin1Char('/'))) {
-        base.chop(1);
+    // 用 QUrl 分别处理 path 与 query：Azure 风格的 ?api-version=... 必须原样保留，
+    // 不能再把 "/v1/chat/completions" 直接拼到整条字符串末尾（会落进 query 里）。
+    QUrl url(base);
+    if (!url.isValid() || url.host().isEmpty()) {
+        return base;
     }
 
-    // 去掉协议之外的重复斜杠，避免拼出 https://host//v1/...
-    static const QRegularExpression duplicateSlashes(QStringLiteral("(?<!:)/{2,}"));
-    base.replace(duplicateSlashes, QStringLiteral("/"));
+    QString path = url.path();
+    while (path.endsWith(QLatin1Char('/'))) {
+        path.chop(1);
+    }
 
     // 允许用户填写 https://api.deepseek.com、.../v1，或直接填完整地址
-    if (base.endsWith(QStringLiteral("/chat/completions"), Qt::CaseInsensitive)) {
-        return base;
+    if (path.endsWith(QStringLiteral("/chat/completions"), Qt::CaseInsensitive)) {
+        url.setPath(path);
+        return url.toString();
     }
 
     // 大多数兼容 OpenAI 的服务都需要 /v1；已经带版本号（如 /v1、/compatible-mode/v1）时不重复追加
     static const QRegularExpression versionSegment(
         QStringLiteral("(?:^|/)v\\d+(?:beta|alpha)?(?:/|$)"),
         QRegularExpression::CaseInsensitiveOption);
-    if (!versionSegment.match(QUrl(base).path()).hasMatch()) {
-        base += QStringLiteral("/v1");
+    if (!versionSegment.match(path).hasMatch()) {
+        path += QStringLiteral("/v1");
     }
 
-    return base + QStringLiteral("/chat/completions");
+    path += QStringLiteral("/chat/completions");
+    url.setPath(path);
+    return url.toString();
 }
 
 bool AiManager::isSecureEndpoint(const QUrl &url)
@@ -470,6 +531,33 @@ bool AiManager::ensureApiKey()
         return true;
     }
     emit textAiKeyMissing();
+    return false;
+}
+
+QString AiManager::noNetworkMessage()
+{
+    return QStringLiteral("当前无网络连接，请检查网络后重试");
+}
+
+QString AiManager::busyMessage()
+{
+    return QStringLiteral("上一个 AI 请求还在进行中，请稍候再试");
+}
+
+bool AiManager::ensureNetworkOnline()
+{
+    if (networkAvailable()) {
+        return true;
+    }
+
+    const QString message = noNetworkMessage();
+    AiErrorInfo info = localFailure(AiErrorKind::NoNetwork, message);
+    info.diagnostic = QStringLiteral("kind=NET_NO_NETWORK\nreachability=%1")
+                          .arg(reachabilityName(reachability_));
+    qWarning().noquote() << "[NET] blocked | reason=no_network | stage=entry | reachability="
+                         << reachabilityName(reachability_);
+    rememberDiagnostic(info);
+    emit diagnosisRequested(message);
     return false;
 }
 
@@ -511,14 +599,36 @@ void AiManager::postChat(const QJsonObject &payload, const QString &key, const Q
     isRequesting_ = true;
     QNetworkReply *reply =
         network_->post(request, QJsonDocument(payload).toJson(QJsonDocument::Compact));
+    activeReply_ = reply;
 
     connect(reply, &QNetworkReply::finished, this,
             [this, reply, handler = std::move(handler), requestUrl, timeoutMs, elapsed]() {
                 const QByteArray body = reply->readAll();
-                reply->deleteLater();
+                const QNetworkReply::NetworkError error = reply->error();
+                const bool aborted = userAborted_;
+                userAborted_ = false;
+                activeReply_ = nullptr;
+                // 顺序敏感：先复位请求闸门，再调用 handler —— OCR 多步链的下一步在
+                // handler 里发起，若把复位放到 handler 之后，第二步会被自己的重入
+                // 检查拒绝，整个 OCR 流程会永久卡在“请求进行中”。
                 isRequesting_ = false;
 
-                if (reply->error() != QNetworkReply::NoError) {
+                if (aborted) {
+                    // 用户主动取消：发一条“已取消”收尾，不弹诊断窗、不按超时处理
+                    AiErrorInfo info = localFailure(AiErrorKind::Cancelled,
+                                                    QStringLiteral("已取消本次 AI 请求"));
+                    // 取消也打一条诊断，但 kind 单独标记，供 OCR 链判断是否终止
+                    info.diagnostic = QStringLiteral("kind=%1\nurl=%2")
+                                          .arg(errorKindName(info.kind), sanitizedUrl(requestUrl));
+                    qInfo().noquote() << "[NET] request cancelled | url="
+                                      << sanitizedUrl(requestUrl);
+                    rememberDiagnostic(info);
+                    reply->deleteLater();
+                    handler(false, QString(), info);
+                    return;
+                }
+
+                if (error != QNetworkReply::NoError) {
                     const AiErrorInfo info =
                         classifyFailure(reply, requestUrl, body, elapsed.elapsed(), timeoutMs);
                     qWarning().noquote() << "[NET] request failed | kind="
@@ -535,6 +645,7 @@ void AiManager::postChat(const QJsonObject &payload, const QString &key, const Q
                     }
                     rememberDiagnostic(info);
                     emit diagnosisRequested(info.userMessage);
+                    reply->deleteLater();
                     handler(false, QString(), info);
                     return;
                 }
@@ -543,16 +654,22 @@ void AiManager::postChat(const QJsonObject &payload, const QString &key, const Q
                 const QJsonArray choices =
                     document.object().value(QStringLiteral("choices")).toArray();
                 if (choices.isEmpty()) {
+                    // 200 也可能带 {"error":...}，优先回显服务端原因而不是笼统的“内容为空”
+                    const QString serverDetail = responseErrorMessage(body);
                     AiErrorInfo info = localFailure(
                         AiErrorKind::Parse,
-                        document.isObject()
-                            ? QStringLiteral("AI 返回内容为空")
-                            : QStringLiteral("AI 返回数据异常，请检查 Base URL 是否指向兼容 OpenAI 的接口"));
+                        !serverDetail.isEmpty()
+                            ? QStringLiteral("AI 接口返回错误：") + serverDetail
+                            : (document.isObject()
+                                   ? QStringLiteral("AI 返回内容为空")
+                                   : QStringLiteral(
+                                         "AI 返回数据异常，请检查 Base URL 是否指向兼容 OpenAI 的接口")));
                     info.diagnostic = QStringLiteral("kind=API_PARSE\nhttp=200\nbody=%1")
                                           .arg(maskedBody(body));
                     qWarning().noquote() << "[NET] parse failed | url=" << sanitizedUrl(requestUrl);
                     rememberDiagnostic(info);
                     emit diagnosisRequested(info.userMessage);
+                    reply->deleteLater();
                     handler(false, QString(), info);
                     return;
                 }
@@ -571,10 +688,12 @@ void AiManager::postChat(const QJsonObject &payload, const QString &key, const Q
                                           .arg(maskedBody(body));
                     rememberDiagnostic(info);
                     emit diagnosisRequested(info.userMessage);
+                    reply->deleteLater();
                     handler(false, QString(), info);
                     return;
                 }
 
+                reply->deleteLater();
                 handler(true, content, AiErrorInfo{});
             });
 }
@@ -603,8 +722,32 @@ void AiManager::generateFunction(const QString &prompt)
     requestCompletion(functionPrompt(description), RequestKind::FunctionExpression);
 }
 
+void AiManager::abort()
+{
+    if (!isRequesting_ || activeReply_ == nullptr) {
+        return;
+    }
+
+    // 只打标记 + 断开连接，收尾统一交给 finished 回调，避免在 abort 里同步改状态造成重入
+    userAborted_ = true;
+    qInfo().noquote() << "[NET] cancel requested by user";
+    activeReply_->abort();
+}
+
 void AiManager::requestCompletion(const QString &prompt, RequestKind kind)
 {
+    // 先查网络再查 Key：断网时给用户“无网络连接”，而不是把问题误报成“没配置密钥”
+    if (!ensureNetworkOnline()) {
+        emitFailure(kind, noNetworkMessage());
+        return;
+    }
+
+    // 入口级重入闸门：在读取图片 / 改写 OCR 暂存之前拦下并发点击
+    if (isRequesting_) {
+        emitFailure(kind, busyMessage());
+        return;
+    }
+
     if (!ensureApiKey()) {
         // 文本任务绝不发任何后台请求，也不静默失败：通知界面引导用户去设置页
         emitFailure(kind, missingKeyMessage());
@@ -727,53 +870,83 @@ bool AiManager::prepareOcrImage(const QString &filePath)
         return false;
     }
 
-    QFile file(filePath);
-    if (!file.open(QIODevice::ReadOnly)) {
-        qWarning() << "cannot open image for OCR:" << filePath;
+    const QFileInfo info(filePath);
+    if (!info.isFile() || info.size() <= 0 || info.size() > kMaxImageBytes) {
+        qWarning().noquote() << "[OCR] image rejected | path=" << filePath
+                             << "| size=" << info.size();
         return false;
     }
 
-    if (file.size() > kMaxImageBytes) {
-        qWarning() << "image too large for OCR:" << filePath;
+    // 关键瘦身：让 QImageReader 在解码阶段就缩到长边 1920px，大图不会整张进内存；
+    // 再统一重编码为 JPEG(85) 后 base64，避免原图过大导致网络请求超时。
+    constexpr int kMaxImageEdge = 1920;
+    QImageReader reader(filePath);
+    reader.setAutoTransform(true);
+    const QSize original = reader.size();
+    if (original.isValid()
+        && (original.width() > kMaxImageEdge || original.height() > kMaxImageEdge)) {
+        reader.setScaledSize(original.scaled(QSize(kMaxImageEdge, kMaxImageEdge),
+                                             Qt::KeepAspectRatio));
+        qInfo().noquote() << "[OCR] downscale |" << original << "->" << reader.size();
+    }
+
+    QImage image = reader.read();
+    if (image.isNull()) {
+        qWarning().noquote() << "[OCR] decode failed | path=" << filePath
+                             << "| error=" << reader.errorString();
         return false;
     }
+    if (image.width() > kMaxImageEdge || image.height() > kMaxImageEdge) {
+        image = image.scaled(kMaxImageEdge, kMaxImageEdge, Qt::KeepAspectRatio,
+                             Qt::SmoothTransformation);
+    }
 
-    const QByteArray raw = file.readAll();
-    file.close();
-    if (raw.isEmpty()) {
-        qWarning() << "empty image for OCR:" << filePath;
+    // 透明 PNG 直接转 JPEG 会把透明区变黑，先铺白底再合成，OCR 更稳定
+    QImage flattened(image.size(), QImage::Format_RGB32);
+    flattened.fill(Qt::white);
+    {
+        QPainter painter(&flattened);
+        painter.drawImage(0, 0, image);
+    }
+
+    QByteArray jpeg;
+    QBuffer buffer(&jpeg);
+    buffer.open(QIODevice::WriteOnly);
+    if (!flattened.save(&buffer, "JPEG", 85)) {
+        qWarning().noquote() << "[OCR] jpeg encode failed | path=" << filePath;
         return false;
     }
+    buffer.close();
 
-    const QString suffix = QFileInfo(filePath).suffix().toLower();
-    QString mime = QStringLiteral("image/jpeg");
-    if (suffix == QStringLiteral("png")) {
-        mime = QStringLiteral("image/png");
-    } else if (suffix == QStringLiteral("webp")) {
-        mime = QStringLiteral("image/webp");
-    } else if (suffix == QStringLiteral("bmp")) {
-        mime = QStringLiteral("image/bmp");
-    } else if (suffix == QStringLiteral("gif")) {
-        mime = QStringLiteral("image/gif");
-    } else if (suffix == QStringLiteral("jpg") || suffix == QStringLiteral("jpeg")) {
-        mime = QStringLiteral("image/jpeg");
-    }
-
-    ocrImageUrl_ = QStringLiteral("data:%1;base64,%2")
-                       .arg(mime, QString::fromLatin1(raw.toBase64()));
+    qInfo().noquote() << "[OCR] prepared | bytes=" << jpeg.size() << "| size="
+                      << flattened.width() << "x" << flattened.height();
+    ocrImageUrl_ = QStringLiteral("data:image/jpeg;base64,%1")
+                       .arg(QString::fromLatin1(jpeg.toBase64()));
     return true;
 }
 
 void AiManager::ocrFromImage(const QString &filePath)
 {
-    ocrCategory_.clear();
-    ocrFirstPass_.clear();
-    ocrSecondPass_.clear();
-
+    // 入口闸门顺序：网络 → 是否有在途请求 → Key。
+    // 必须在这三步之后才清空 / 改写 ocr* 暂存：OCR 三步链共用同一组成员变量，
+    // 若先清空再检查，在途的名单 OCR 后续步骤会拿到这一轮的图片，把成绩单当名单导入。
+    if (!ensureNetworkOnline()) {
+        failOcr(noNetworkMessage());
+        return;
+    }
+    if (isRequesting_) {
+        failOcr(busyMessage());
+        return;
+    }
     if (!ensureApiKey()) {
         failOcr(missingKeyMessage());
         return;
     }
+
+    ocrCategory_.clear();
+    ocrFirstPass_.clear();
+    ocrSecondPass_.clear();
+    ocrImageUrl_.clear();
 
     if (!prepareOcrImage(filePath)) {
         failOcr(QStringLiteral("图片识别失败，请重试或手动导入（图片需小于 12 MB）"));
@@ -786,10 +959,26 @@ void AiManager::ocrFromImage(const QString &filePath)
 
 void AiManager::ocrScoresFromImage(const QString &filePath)
 {
+    // 与名单 OCR 相同的入口闸门顺序；成绩单 OCR 与名单 OCR 共用 ocrImageUrl_，
+    // 在途请求未结束时绝不允许覆盖，否则会把成绩单图片串进名单识别链。
+    if (!ensureNetworkOnline()) {
+        failOcr(noNetworkMessage());
+        return;
+    }
+    if (isRequesting_) {
+        failOcr(busyMessage());
+        return;
+    }
     if (!ensureApiKey()) {
         failOcr(missingKeyMessage());
         return;
     }
+
+    // 进入本流程后先清空上一轮暂存，避免类别 / 两遍名单残留串到这一次
+    ocrCategory_.clear();
+    ocrFirstPass_.clear();
+    ocrSecondPass_.clear();
+    ocrImageUrl_.clear();
 
     if (!prepareOcrImage(filePath)) {
         failOcr(QStringLiteral("图片识别失败，请重试或手动导入（图片需小于 12 MB）"));
@@ -851,7 +1040,12 @@ void AiManager::requestOcrExtraction()
                     emit ocrProgress(QStringLiteral("正在二次校验提取结果..."));
                     postOcrChat(extractionPrompt(ocrCategory_, true), kOcrTimeoutMs,
                                 [this](bool verified, const QString &secondContent,
-                                       const AiErrorInfo &) {
+                                       const AiErrorInfo &error) {
+                                    // 用户主动取消时整条链必须终止，不能把第一遍结果当成功导出
+                                    if (!verified && error.kind == AiErrorKind::Cancelled) {
+                                        failOcr(error.userMessage);
+                                        return;
+                                    }
                                     // 第二遍失败时直接采用第一遍的结果，不再要求用户重来
                                     if (!verified) {
                                         emit ocrRosterReady(ocrFirstPass_);
@@ -872,7 +1066,13 @@ void AiManager::requestOcrExtraction()
 void AiManager::requestOcrVerification()
 {
     postOcrChat(verificationPrompt(ocrCategory_), kOcrTimeoutMs,
-                [this](bool ok, const QString &content, const AiErrorInfo &) {
+                [this](bool ok, const QString &content, const AiErrorInfo &error) {
+                    // 取消发生在校验步同样终止，不回退到前两遍的旧结果
+                    if (!ok && error.kind == AiErrorKind::Cancelled) {
+                        failOcr(error.userMessage);
+                        return;
+                    }
+
                     QStringList third;
                     if (ok) {
                         third = parseNameLines(content);

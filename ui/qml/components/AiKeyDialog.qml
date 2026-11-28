@@ -15,6 +15,8 @@ Item {
     property bool opened: false
     // 默认直接跳设置页；结果贺卡等覆盖层场景可关闭该行为并自行处理
     property bool navigateToSettings: true
+    // 防连点：淡出期间遮罩仍可点击，重复点击会重复跳转设置页 / 重复发出 configureRequested
+    property bool acting: false
 
     anchors.fill: parent
     visible: opacity > 0.001
@@ -30,6 +32,7 @@ Item {
     signal configureRequested()
 
     function open() {
+        acting = false
         opened = true
     }
 
@@ -62,6 +65,8 @@ Item {
         height: contentColumn.height + 48
         radius: Theme.radiusDialog
         color: Theme.surface
+        border.width: 1
+        border.color: Theme.hairline
         scale: dialog.opened ? 1.0 : 0.96
 
         Behavior on scale {
@@ -120,6 +125,10 @@ Item {
                     text: "前往设置"
                     primary: true
                     onClicked: {
+                        // 连点保护：一次打开只允许跳转/回调一次
+                        if (dialog.acting)
+                            return
+                        dialog.acting = true
                         dialog.close()
                         if (dialog.navigateToSettings) {
                             if (Window.window && typeof Window.window.navigate === "function")
@@ -142,10 +151,11 @@ Item {
 
         width: 110
         height: 40
-        scale: mouse.pressed ? 0.95 : 1.0
+        scale: mouse.pressed ? 0.96 : 1.0
 
+        // 按压缩放：跨度 4%，交给渲染线程
         Behavior on scale {
-            NumberAnimation {
+            ScaleAnimator {
                 duration: Theme.durationFast
                 easing.type: Easing.OutCubic
             }
@@ -165,8 +175,10 @@ Item {
             color: button.primary ? Theme.white : Theme.primarySoft
             opacity: mouse.containsMouse ? (button.primary ? 0.12 : 0.6) : 0.0
 
+            // 悬停高光：底色固定、只有 opacity 在动，可交给渲染线程；
+            // 中断最多让淡入淡出提前结束，不会出现颜色/透明度不同步
             Behavior on opacity {
-                NumberAnimation {
+                OpacityAnimator {
                     duration: Theme.durationFast
                     easing.type: Easing.OutCubic
                 }

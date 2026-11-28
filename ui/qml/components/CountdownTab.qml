@@ -1,6 +1,7 @@
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
+import QtQuick.Window
 
 import ".."
 
@@ -16,18 +17,23 @@ Item {
     property bool timerRunning: false
     property bool timerFinished: false
     property bool timerCustomSyncing: false
+    // 预设时长（分钟）：常量提到属性上，不在 Repeater 的 model 里写字面量数组
+    readonly property var presetMinutes: [1, 3, 5, 10, 25]
 
     function timerFormatted(milliseconds) {
         var total = Math.max(0, Math.ceil(milliseconds / 1000))
         var hours = Math.floor(total / 3600)
         var minutes = Math.floor((total % 3600) / 60)
         var seconds = total % 60
-        var pad = function(value) {
-            return value < 10 ? "0" + value : String(value)
-        }
         if (hours > 0)
-            return hours + ":" + pad(minutes) + ":" + pad(seconds)
-        return pad(minutes) + ":" + pad(seconds)
+            return hours + ":" + timerPad(minutes) + ":" + timerPad(seconds)
+        return timerPad(minutes) + ":" + timerPad(seconds)
+    }
+
+    // 补零提到独立函数：剩下的秒数文字每 100ms 求值一次，原实现在 timerFormatted 里
+    // 每次调用都会新建一个 pad 闭包
+    function timerPad(value) {
+        return value < 10 ? "0" + value : String(value)
     }
 
     function timerStart() {
@@ -125,9 +131,8 @@ Item {
         contentHeight: timerCard.height + 32
         boundsBehavior: Flickable.StopAtBounds
 
-        ScrollBar.vertical: ScrollBar {
-            width: 0
-            policy: ScrollBar.AlwaysOff
+        ScrollBar.vertical: AppScrollBar {
+            policy: ScrollBar.AsNeeded
         }
 
         GroupedList {
@@ -232,7 +237,7 @@ Item {
                 spacing: 8
 
                 Repeater {
-                    model: [1, 3, 5, 10, 25]
+                    model: root.presetMinutes
 
                     delegate: Rectangle {
                         width: (parent.width - 32) / 5

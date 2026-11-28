@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <utility>
 
 namespace xieqian::core {
@@ -20,8 +21,12 @@ std::optional<std::string> DrawEngine::drawOne(const Roster &roster)
 std::vector<std::string> DrawEngine::drawMultiple(const Roster &roster, std::size_t count)
 {
     std::vector<std::string> winners;
-    const std::vector<Participant> picked =
-        draw(roster.enabledParticipants(), static_cast<int>(count), DrawStrategy::Random);
+    const std::vector<Participant> candidates = roster.enabledParticipants();
+    // size_t → int 的窄化在超大请求下会变成负数（实现定义行为），先夹到 int 上限；
+    // 再由 draw() 按候选人数量截断，保证“请求数大于人数时返回全部”的语义不变。
+    const auto requested = static_cast<int>(
+        std::min<std::size_t>(count, static_cast<std::size_t>(std::numeric_limits<int>::max())));
+    const std::vector<Participant> picked = draw(candidates, requested, DrawStrategy::Random);
     winners.reserve(picked.size());
     for (const Participant &participant : picked) {
         winners.push_back(participant.name);
@@ -53,6 +58,7 @@ std::vector<Participant> DrawEngine::draw(const std::vector<Participant> &pool, 
             (drawn ? seen : unseen).push_back(index);
         }
     } else {
+        // 未识别的策略值（旧配置 / 非法枚举）一律按等概率处理，保证安全返回而不是崩溃。
         for (std::size_t index = 0; index < pool.size(); ++index) {
             unseen.push_back(index);
         }
@@ -169,7 +175,10 @@ std::vector<Participant> DrawEngine::drawWeighted(const std::vector<Participant>
         if (weights != nullptr) {
             return remainingWeights[index];
         }
-        return dynamicWeights_ ? dynamicWeight(participant) : std::max(0.0, participant.weight);
+        // 非有限权重（NaN/Inf）与负数一律按 0 处理：既符合“非法权重按 0”的契约，
+        // 也避免单个坏值污染总和、把整轮采样拖回等概率兜底。
+        const double weight = dynamicWeights_ ? dynamicWeight(participant) : participant.weight;
+        return std::isfinite(weight) ? std::max(0.0, weight) : 0.0;
     };
 
     // 权重总和低于该阈值即视为“全部衰减到 0”：轮盘采样在总和为 0 时永远

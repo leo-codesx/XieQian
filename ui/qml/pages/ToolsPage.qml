@@ -1,7 +1,6 @@
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
-import QtQuick.Window
 
 import ".."
 import "../components"
@@ -20,7 +19,6 @@ Item {
     readonly property bool reducedMotion: !backendBridge.motionEnabled
     readonly property int modeCalculator: 0
     readonly property int modePlotter: 1
-    readonly property int modeTimer: 2
 
     property int mode: modeCalculator
 
@@ -103,6 +101,10 @@ Item {
     property bool aiBusy: false
     property string aiStatus: ""
     property string aiPrompt: ""
+    // 记录本次 AI 生成的起始时间：连点「取消生成」不会把刚发起的请求立刻中断
+    property double aiStartedAt: 0
+    // 绘制是同步计算，连点时用 callLater 合并成一次，避免同一帧内重复采样
+    property bool drawQueued: false
 
     function calcClear() {
         calcExpression = ""
@@ -642,7 +644,22 @@ Item {
                             "uniform": true })
     }
 
+    // 连点「绘制」合并成一次：整屏采样是同步计算，连点不该叠着跑
+    function requestDraw() {
+        if (drawQueued)
+            return
+
+        drawQueued = true
+        Qt.callLater(function() {
+            if (!page.drawQueued)
+                return
+            page.drawQueued = false
+            page.drawPlot()
+        })
+    }
+
     function drawPlot() {
+        drawQueued = false
         plotError = ""
         hasPlot = false
         plotPaths = []
@@ -686,6 +703,7 @@ Item {
         }
 
         aiBusy = true
+        aiStartedAt = Date.now()
         aiStatus = "AI 正在推导表达式..."
         plotError = ""
         backendBridge.aiManager.generateFunction(prompt)
@@ -724,6 +742,8 @@ Item {
         }
     }
 
+    // 保留 NumberAnimation 而非 Animator：plotProgress 的中间值要被画布 onPaint
+    // 在 GUI 线程逐帧读取来「生长」曲线；Animator 只在结束后写回属性，动画会直接跳到终点。
     NumberAnimation {
         id: growthAnimation
         target: page
@@ -806,9 +826,8 @@ Item {
                     contentHeight: calcSheet.height + 32
                     boundsBehavior: Flickable.StopAtBounds
 
-                    ScrollBar.vertical: ScrollBar {
-                        width: 0
-                        policy: ScrollBar.AlwaysOff
+                    ScrollBar.vertical: AppScrollBar {
+                        policy: ScrollBar.AsNeeded
                     }
 
                     // 计算器整体放在一张独立白色圆角卡片上，与浅灰页面背景分层
@@ -827,8 +846,8 @@ Item {
                             height: 120
                             radius: Theme.radiusCard
                             color: Theme.surface
-
-                            CardShadow {}
+                            border.width: 1
+                            border.color: Theme.separator
 
                             Column {
                                 anchors.fill: parent
@@ -946,8 +965,8 @@ Item {
                     Layout.fillHeight: true
                     radius: Theme.radiusCard
                     color: Theme.surface
-
-                    CardShadow {}
+                    border.width: 1
+                    border.color: Theme.separator
 
                     Flickable {
                         id: plotPanelFlick
@@ -959,9 +978,8 @@ Item {
                         contentHeight: plotPanel.height
                         boundsBehavior: Flickable.StopAtBounds
 
-                        ScrollBar.vertical: ScrollBar {
-                            width: 0
-                            policy: ScrollBar.AlwaysOff
+                        ScrollBar.vertical: AppScrollBar {
+                            policy: ScrollBar.AsNeeded
                         }
 
                         Column {
@@ -1082,7 +1100,8 @@ Item {
                                     height: 40
                                     primary: true
                                     text: "绘制"
-                                    onClicked: page.drawPlot()
+                                    // 连点合并：同一帧内的重复点击只算一次
+                                    onClicked: page.requestDraw()
                                 }
 
                                 ToolAction {
@@ -1168,7 +1187,7 @@ Item {
                             Rectangle {
                                 width: parent.width
                                 height: 1
-                                color: Theme.withAlpha(Theme.maskBase, 0.06)
+                                color: Theme.separator
                             }
 
                             Text {
@@ -1210,9 +1229,18 @@ Item {
                                 width: parent.width
                                 height: 40
                                 primary: true
-                                enabled: !page.aiBusy
-                                text: page.aiBusy ? "生成中…" : "AI 生成函数"
-                                onClicked: page.generateByAI()
+                                // 生成中仍可点：同一按钮切换为「取消生成」，中断在途请求
+                                enabled: true
+                                text: page.aiBusy ? "取消生成" : "AI 生成函数"
+                                onClicked: {
+                                    // 连点防御：双击的第二下不能把刚发起的生成立刻取消
+                                    if (page.aiBusy) {
+                                        if (Date.now() - page.aiStartedAt >= 800)
+                                            backendBridge.aiManager.abort()
+                                    } else {
+                                        page.generateByAI()
+                                    }
+                                }
                             }
 
                             Text {
@@ -1234,14 +1262,9 @@ Item {
                     Layout.fillHeight: true
                     radius: Theme.radiusCard
                     color: Theme.surface
+                    border.width: 1
+                    border.color: Theme.separator
                     clip: true
-
-                    Rectangle {
-                        anchors.fill: parent
-                        anchors.margins: 1
-                        radius: parent.radius - 1
-                        color: Theme.white
-                    }
 
                     Canvas {
                         id: plotCanvas
@@ -1489,6 +1512,7 @@ Item {
             // ─────────────────────────────────────────────────────
             CountdownTab {
             }
+        }
     }
 
     // ─────────────────────────────────────────────────────────────
@@ -1662,6 +1686,20 @@ Item {
             }
         }
 
+        // 底部内沿微阴影：用纯 Rectangle 叠一条 1–2px 的半透明内沿模拟阴影，
+        // 不引入任何特效元素，跟随按键圆角与按压 translate 动效一起移动。
+        Rectangle {
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.bottom: parent.bottom
+            anchors.leftMargin: 1
+            anchors.rightMargin: 1
+            anchors.bottomMargin: 1
+            height: 2
+            radius: 14
+            color: Theme.withAlpha(Theme.maskBase, 0.05)
+        }
+
         Text {
             anchors.centerIn: parent
             text: key.label
@@ -1697,7 +1735,7 @@ Item {
         enabled: true
         opacity: enabled ? 1.0 : 0.45
         scale: mouse.pressed && enabled
-               ? 0.95
+               ? 0.96
                : (mouse.containsMouse && enabled ? 1.02 : 1.0)
 
         Behavior on opacity {

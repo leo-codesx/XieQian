@@ -37,6 +37,9 @@ class BackendBridge : public QObject
     Q_PROPERTY(bool storageReady READ storageReady NOTIFY storageReadyChanged)
     Q_PROPERTY(QString storageError READ storageError NOTIFY storageReadyChanged)
     Q_PROPERTY(QString databasePath READ databasePath NOTIFY databasePathChanged)
+    // 数据目录落在系统盘（或注册表 DataPath 缺失走了回退链）时为 true，
+    // 界面据此显示“还原卡可能清空数据”的警示横幅
+    Q_PROPERTY(bool dataPathWarning READ dataPathWarning NOTIFY databasePathChanged)
 
 public:
     explicit BackendBridge(QObject *parent = nullptr);
@@ -108,6 +111,9 @@ public:
     QString storageError() const;
     // 实际生效的数据目录（回退链逐级下探后的结果），供开发者页只读展示
     QString databasePath() const;
+    bool dataPathWarning() const;
+    // 启动自检发现数据库损坏并被隔离时返回旧库路径，供 main.cpp 弹窗告知用户
+    QString recoveredDatabasePath() const;
 
 signals:
     void rosterUpdated();
@@ -138,7 +144,10 @@ private:
     };
 
     void recordDraw(const std::vector<xieqian::core::Participant> &winners);
-    [[nodiscard]] xieqian::core::DrawStrategy strategyFor() const;
+    // 冻结抽奖快照：复制一份当前参与者；动态权重开启时把 effectiveWeight 写进副本，
+    // 并通过 weights 输出与快照一一对应的权重数组，交给 DrawEngine 做纯加权采样。
+    [[nodiscard]] std::vector<xieqian::core::Participant> buildDrawSnapshot(
+        std::vector<double> &weights) const;
     [[nodiscard]] double calculateEffectiveWeight(const xieqian::core::Participant &participant) const;
     [[nodiscard]] double effectiveWeight(const xieqian::core::Participant &participant) const;
     // id → 下标索引：转盘刷新时 QML 会按人查询权重，线性扫描在千人名单上会退化成 O(n²)
@@ -194,6 +203,7 @@ private:
     QString aiModel_;
     QString storageError_;
     QString lastError_;
+    QString recoveredDatabasePath_;
     xieqian::core::DrawStrategy drawStrategy_ = xieqian::core::DrawStrategy::Random;
     int drawCount_ = 1;
     bool soundEnabled_ = true;
@@ -201,6 +211,7 @@ private:
     bool dynamicWeights_ = false;
     bool firstRunSeen_ = false;
     bool storageReady_ = false;
+    bool dataPathWarning_ = false;
     bool healthHandled_ = false;
     bool dirty_ = false;
     bool historyRewritePending_ = false;

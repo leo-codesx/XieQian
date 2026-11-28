@@ -1,5 +1,4 @@
 import QtQuick
-import QtQuick.Effects
 
 import ".."
 
@@ -41,14 +40,7 @@ Item {
         }
     }
 
-    CardShadowBehind {
-        z: 0
-        target: card
-        shadowBlur: 0.75
-        shadowOffsetY: 18
-        shadowColor: Theme.withAlpha(Theme.maskBase, 0.22)
-    }
-
+    // 首次启动欢迎卡：纯白大圆角 + 1px 发丝描边（原投影层已改描边）
     Rectangle {
         id: card
 
@@ -57,6 +49,8 @@ Item {
         height: 372
         radius: Theme.radiusDialog
         color: Theme.surface
+        border.width: 1
+        border.color: Theme.hairline
         scale: dialog.opened ? 1.0 : 0.96
 
         Behavior on scale {
@@ -122,8 +116,6 @@ Item {
         }
 
         Text {
-            id: hintText
-
             anchors.top: bodyText.bottom
             anchors.topMargin: 10
             anchors.left: parent.left
@@ -139,8 +131,6 @@ Item {
         }
 
         Item {
-            id: startButton
-
             anchors.bottom: parent.bottom
             anchors.bottomMargin: 34
             anchors.horizontalCenter: parent.horizontalCenter
@@ -148,15 +138,14 @@ Item {
             height: 48
 
             Rectangle {
-                id: buttonBody
-
                 anchors.fill: parent
                 radius: Theme.radiusPill
                 gradient: Theme.primaryGradient
-                scale: startMouse.pressed ? 0.97 : (startMouse.containsMouse ? 1.02 : 1.0)
+                scale: startMouse.pressed ? 0.96 : (startMouse.containsMouse ? 1.02 : 1.0)
 
+                // 按压缩放：跨度 4%，交给渲染线程
                 Behavior on scale {
-                    NumberAnimation {
+                    ScaleAnimator {
                         duration: Theme.durationFast
                         easing.type: Easing.OutCubic
                     }

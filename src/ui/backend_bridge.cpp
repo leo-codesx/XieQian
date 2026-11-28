@@ -118,6 +118,20 @@ bool looksLikeSqliteDatabase(const QString &path)
     return file.read(16).startsWith("SQLite format 3");
 }
 
+// 判断目录是否落在系统盘（通常是 C:）。机房还原卡一般只还原系统盘，
+// 数据放在这里等于每次重启都有被清空的风险。
+bool isSystemDrivePath(const QString &path)
+{
+    if (path.isEmpty()) {
+        return true;
+    }
+
+    const QString systemDrive =
+        qEnvironmentVariable("SystemDrive", QStringLiteral("C:")).toUpper();
+    const QString native = QDir::toNativeSeparators(QFileInfo(path).absoluteFilePath());
+    return native.startsWith(systemDrive + QLatin1Char('\\'), Qt::CaseInsensitive);
+}
+
 void removeSqliteSidecars(const QString &dbPath)
 {
     QFile::remove(dbPath + QStringLiteral("-wal"));
@@ -182,8 +196,14 @@ bool BackendBridge::openDatabase()
 
     QDir().mkpath(QFileInfo(path).absolutePath());
 
+    // openDatabase 允许被反复调用（恢复损坏库、导入覆盖、启动重建都会走这里）。
+    // 旧连接必须先在本对象里 close + 丢弃句柄副本，再 removeDatabase；否则同名
+    // addDatabase 会顶替旧连接并触发 Qt 的 "connection still in use"，旧文件句柄也释放不掉。
+    closeDatabase();
+
     const QString connection = QString::fromLatin1(kConnectionName);
     if (QSqlDatabase::contains(connection)) {
+        // 兜底：本对象已无副本、注册表里仍残留（例如上次 open 失败后未清理）
         QSqlDatabase::removeDatabase(connection);
     }
 
@@ -213,16 +233,23 @@ bool BackendBridge::openDatabase()
 
 void BackendBridge::closeDatabase()
 {
-    if (!database_.isValid()) {
-        return;
+    // QSqlDatabase 只是连接句柄的副本：Qt 要求按 close() → 丢弃本对象副本 →
+    // removeDatabase() 的顺序清理。顺序反了会报 "connection still in use"，
+    // 旧连接连同 data.db 的文件句柄都不会释放（Windows 上会让改名/覆盖直接失败）。
+    QString connection;
+    if (database_.isValid()) {
+        connection = database_.connectionName();
+        if (database_.isOpen()) {
+            database_.close();
+        }
+        database_ = QSqlDatabase();
     }
 
-    const QString connection = database_.connectionName();
-    if (database_.isOpen()) {
-        database_.close();
+    if (connection.isEmpty()) {
+        // 本对象没有有效句柄时也清一次固定连接名，兜住 open 失败/重复打开遗留的注册项
+        connection = QString::fromLatin1(kConnectionName);
     }
-    database_ = QSqlDatabase();
-    if (!connection.isEmpty()) {
+    if (QSqlDatabase::contains(connection)) {
         QSqlDatabase::removeDatabase(connection);
     }
 }
@@ -338,14 +365,23 @@ void BackendBridge::beginHealthCheck()
         return;
     }
 
-    // 超时：先乐观放行，结果回来后补处理
+    // 超时：先乐观放行，结果回来后补处理。finished 由 QFutureWatcher 在其所属
+    // 线程（主线程）派发，因此这里的状态修改与信号发射都在主线程；处理完立刻
+    // 把 watcher 交给 deleteLater 并清空成员，避免留下悬挂指针。
     connect(healthWatcher_, &QFutureWatcher<xieqian::storage::Health>::finished, this, [this]() {
-        finishHealthCheck(healthWatcher_->result());
-    });
-    if (healthWatcher_->isFinished()) {
-        finishHealthCheck(healthWatcher_->result());
-        delete healthWatcher_;
+        QFutureWatcher<xieqian::storage::Health> *watcher = healthWatcher_;
         healthWatcher_ = nullptr;
+        if (watcher == nullptr) {
+            return;
+        }
+        finishHealthCheck(watcher->result());
+        watcher->deleteLater();
+    });
+    if (healthWatcher_ != nullptr && healthWatcher_->isFinished()) {
+        QFutureWatcher<xieqian::storage::Health> *watcher = healthWatcher_;
+        healthWatcher_ = nullptr;
+        finishHealthCheck(watcher->result());
+        delete watcher;
         return;
     }
 
@@ -405,6 +441,16 @@ bool BackendBridge::recoverFromCorruption(const QString &reason)
     }
     closeDatabase();
 
+    // 除带时间戳的隔离文件外，再留一份固定名 data.db.bak：用户与售后看到 .bak
+    // 就知道这里曾检测到损坏，也便于人工取证。复制失败不阻断重建流程。
+    if (QFile::exists(path)) {
+        const QString bakPath = path + QStringLiteral(".bak");
+        QFile::remove(bakPath);
+        if (!QFile::copy(path, bakPath)) {
+            qWarning().noquote() << "[DB] bak copy skipped | path=" << bakPath;
+        }
+    }
+
     const QString stamp = QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd_HHmmss"));
     const xieqian::storage::Isolation isolation = xieqian::storage::isolateCorrupted(path, stamp);
     if (!isolation.ok) {
@@ -425,6 +471,8 @@ bool BackendBridge::recoverFromCorruption(const QString &reason)
     }
 
     qWarning().noquote() << "[DB] recovered | oldFile=" << isolation.target << "| reason=" << reason;
+    // 记录隔离结果，main.cpp 启动后据此弹窗告知“数据已隔离并重置”，避免用户以为数据无故消失
+    recoveredDatabasePath_ = isolation.target;
     storageReady_ = true;
     emit storageReadyChanged();
     emit storageRecovered(isolation.target);
@@ -449,6 +497,12 @@ bool BackendBridge::ensureWritableDataDirectory()
                << QStandardPaths::writableLocation(QStandardPaths::TempLocation);
     candidates.removeDuplicates();
 
+    const auto samePath = [](const QString &left, const QString &right) {
+        return QFileInfo(left).absoluteFilePath().compare(QFileInfo(right).absoluteFilePath(),
+                                                          Qt::CaseInsensitive)
+               == 0;
+    };
+
     for (const QString &candidate : candidates) {
         if (candidate.isEmpty()) {
             continue;
@@ -467,11 +521,18 @@ bool BackendBridge::ensureWritableDataDirectory()
         probe.close();
 
         dataDirectory_ = candidate;
-        qInfo().noquote() << "[DB] data directory | path=" << dataDirectory_;
+        const bool usedRegistryPath = !custom.isEmpty() && samePath(candidate, custom);
+        // 两种风险都算“可能被还原清空”：注册表 DataPath 缺失走了回退链，
+        // 或用户自己把目录选在了系统盘。界面会据此显示警示横幅。
+        dataPathWarning_ = !usedRegistryPath || isSystemDrivePath(candidate);
+        qInfo().noquote() << "[DB] data directory | path=" << dataDirectory_
+                          << "| fromRegistry=" << usedRegistryPath
+                          << "| systemDrive=" << isSystemDrivePath(candidate);
         emit databasePathChanged();
         return true;
     }
 
+    dataPathWarning_ = true;
     return false;
 }
 
@@ -481,6 +542,16 @@ QString BackendBridge::databasePath() const
         return QString();
     }
     return QDir(dataDirectory_).filePath(QStringLiteral("data.db"));
+}
+
+bool BackendBridge::dataPathWarning() const
+{
+    return dataPathWarning_;
+}
+
+QString BackendBridge::recoveredDatabasePath() const
+{
+    return recoveredDatabasePath_;
 }
 
 bool BackendBridge::readState()
@@ -837,23 +908,14 @@ QString BackendBridge::legacyJsonPath()
 
 QString BackendBridge::drawWinner()
 {
-    // 抽奖只读 roster 的冻结快照；动态模式下把有效权重写进快照副本，
-    // 原始名单在开奖前保持不变，避免半途改写导致概率与展示不一致。
-    std::vector<xieqian::core::Participant> snapshot = roster_->enabledParticipants();
-    if (dynamicWeights_) {
-        std::vector<double> baseWeights;
-        baseWeights.reserve(snapshot.size());
-        for (xieqian::core::Participant &participant : snapshot) {
-            baseWeights.push_back(participant.weight);
-            participant.weight = calculateEffectiveWeight(participant);
-        }
-        logWeightSnapshot(snapshot, baseWeights);
-    }
+    std::vector<double> weights;
+    const std::vector<xieqian::core::Participant> frozen = buildDrawSnapshot(weights);
 
-    const std::vector<xieqian::core::Participant> frozen = std::move(snapshot);
+    // 动态权重：把快照里已经算好的 effectiveWeight 显式交给引擎，引擎不再二次衰减；
+    // 其它策略保持原有语义（等概率 / 防连抽），由引擎内部处理。
     const std::vector<xieqian::core::Participant> winners =
-        drawEngine_->draw(frozen, 1,
-                          dynamicWeights_ ? xieqian::core::DrawStrategy::Weighted : strategyFor());
+        dynamicWeights_ ? drawEngine_->drawWithWeights(frozen, 1, weights)
+                        : drawEngine_->draw(frozen, 1, drawStrategy_);
     if (winners.empty()) {
         return QStringLiteral("无可用名单");
     }
@@ -869,21 +931,11 @@ QVariantList BackendBridge::drawMultipleWinners()
     QVariantList winners;
     QStringList names;
 
-    std::vector<xieqian::core::Participant> snapshot = roster_->enabledParticipants();
-    if (dynamicWeights_) {
-        std::vector<double> baseWeights;
-        baseWeights.reserve(snapshot.size());
-        for (xieqian::core::Participant &participant : snapshot) {
-            baseWeights.push_back(participant.weight);
-            participant.weight = calculateEffectiveWeight(participant);
-        }
-        logWeightSnapshot(snapshot, baseWeights);
-    }
-
-    const std::vector<xieqian::core::Participant> frozen = std::move(snapshot);
+    std::vector<double> weights;
+    const std::vector<xieqian::core::Participant> frozen = buildDrawSnapshot(weights);
     const std::vector<xieqian::core::Participant> picked =
-        drawEngine_->draw(frozen, drawCount_,
-                          dynamicWeights_ ? xieqian::core::DrawStrategy::Weighted : strategyFor());
+        dynamicWeights_ ? drawEngine_->drawWithWeights(frozen, drawCount_, weights)
+                        : drawEngine_->draw(frozen, drawCount_, drawStrategy_);
     for (const xieqian::core::Participant &participant : picked) {
         const QString name = QString::fromStdString(participant.name);
         names.append(name);
@@ -932,10 +984,29 @@ void BackendBridge::updateDrawSettings(int count, int strategy)
     emit drawSettingsChanged();
 }
 
-xieqian::core::DrawStrategy BackendBridge::strategyFor() const
+std::vector<xieqian::core::Participant> BackendBridge::buildDrawSnapshot(
+    std::vector<double> &weights) const
 {
-    // 用户选什么就用什么，不再因为“名单里有权重”而静默改判
-    return drawStrategy_;
+    // 快照在开奖前一次性冻结：本次抽样的概率与转盘扇区都基于这份副本，
+    // 中签后的 drawCount/streak 只写回原始名单，不会污染本次抽样。
+    std::vector<xieqian::core::Participant> snapshot = roster_->enabledParticipants();
+    weights.clear();
+    if (!dynamicWeights_) {
+        return snapshot;
+    }
+
+    weights.reserve(snapshot.size());
+    std::vector<double> baseWeights;
+    baseWeights.reserve(snapshot.size());
+    for (xieqian::core::Participant &participant : snapshot) {
+        baseWeights.push_back(participant.weight);
+        // 唯一公式来源：core::dynamicWeight = base * exp(-drawCount/3) * max(0.1, 1-streak*0.2)
+        const double effective = calculateEffectiveWeight(participant);
+        participant.weight = effective;
+        weights.push_back(effective);
+    }
+    logWeightSnapshot(snapshot, baseWeights);
+    return snapshot;
 }
 
 double BackendBridge::calculateEffectiveWeight(const xieqian::core::Participant &participant) const
@@ -944,7 +1015,7 @@ double BackendBridge::calculateEffectiveWeight(const xieqian::core::Participant 
         return participant.weight;
     }
 
-    // 与 DrawEngine 共用同一套动态权重公式，避免两边衰减系数不一致
+    // 与 DrawEngine 及测试共用同一套动态权重公式，避免两边衰减系数不一致
     return xieqian::core::dynamicWeight(participant);
 }
 
@@ -1404,6 +1475,9 @@ int BackendBridge::applyScoreWeights(const QVariantList &entries)
         weights.emplace_back(scored[rank].name, 5.0 - 4.5 * ratio);
     }
 
+    // 先算出每个名单成员的目标权重，确认至少有一人匹配后再统一落盘：
+    // 否则“成绩单一个人都没匹配上”时，会把全体静默改成最低权重却不提示。
+    std::vector<double> targets(roster_->size(), kLowestScoreWeight);
     int updated = 0;
     // 全员重算：成绩单上的人按名次拿权重，没出现在成绩单上的人压到最低档，
     // 否则旧权重会留在池子里把刚刚算好的比例打破。
@@ -1414,15 +1488,17 @@ int BackendBridge::applyScoreWeights(const QVariantList &entries)
                                             return entry.first == name;
                                         });
         if (match != weights.end()) {
-            roster_->setWeight(index, match->second);
+            targets[index] = match->second;
             ++updated;
-        } else {
-            roster_->setWeight(index, kLowestScoreWeight);
         }
     }
 
     if (updated == 0) {
         return 0;
+    }
+
+    for (std::size_t index = 0; index < roster_->size(); ++index) {
+        roster_->setWeight(index, targets[index]);
     }
 
     saveState();
@@ -1793,6 +1869,12 @@ bool BackendBridge::buildDatabaseFromState(const QString &dbPath, const QJsonObj
                 ok = true;
             }
 
+            // 关闭前先把 WAL 合并回主库：随后要按文件字节把这份临时库复制成
+            // data.db，留在 -wal 里的新写入不会被带走（否则导入的数据会丢）
+            {
+                QSqlQuery checkpoint(database_);
+                checkpoint.exec(QStringLiteral("PRAGMA wal_checkpoint(TRUNCATE)"));
+            }
             database_.close();
             database_ = QSqlDatabase();
             storageReady_ = false;
@@ -1815,6 +1897,8 @@ bool BackendBridge::replaceDatabaseFromFile(const QString &sourcePath, QString &
 
     if (QFileInfo(sourcePath).absoluteFilePath() == QFileInfo(dbPath).absoluteFilePath()) {
         if (!openDatabase() || !ensureSchema() || !readState()) {
+            // 失败时不留半开连接：不 close 会一直占着 data.db 的文件句柄
+            closeDatabase();
             error = QStringLiteral("数据库无法读取，请确认文件未被占用");
             return false;
         }

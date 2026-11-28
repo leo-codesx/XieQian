@@ -1,7 +1,6 @@
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
-import QtQuick.Effects
 
 import ".."
 import "../components"
@@ -23,11 +22,31 @@ Item {
     property bool statusFailed: false
     // 文件解析在后台线程进行，期间禁止重复发起
     property bool importBusy: false
+    // 与 AddPage 的 "addPage" 区分开：两个页面常驻，requestId 是防止完成信号串台的唯一依据
+    readonly property string importRequestId: "roster"
 
     readonly property int totalCount: backendBridge.rosterCount
 
+    // 列表显示的初始字、补空格姓名与副标题在刷数据时算好一次，
+    // delegate 只读现成字段，滚动/复用行时不再反复调用 JS 函数
     function refresh() {
-        participants = backendBridge.getParticipantsWithStatus()
+        var source = backendBridge.getParticipantsWithStatus()
+        var decorated = []
+
+        for (var i = 0; i < source.length; ++i) {
+            var item = source[i]
+            decorated.push({
+                "index": item.index,
+                "id": item.id,
+                "name": item.name,
+                "enabled": item.enabled,
+                "initial": initialOf(item.name),
+                "displayName": displayName(item.name),
+                "subtitle": subtitleFor(item)
+            })
+        }
+
+        participants = decorated
     }
 
     function initialOf(name) {
@@ -67,15 +86,20 @@ Item {
         statusFailed = false
         statusMessage = "正在读取文件…"
         statusTimer.stop()
-        backendBridge.requestRosterImport(path, "roster")
+        importWatchdog.restart()
+        backendBridge.requestRosterImport(path, page.importRequestId)
     }
 
     function finishRosterImport(entries, errorText) {
+        importWatchdog.stop()
         importBusy = false
 
-        if (errorText.length > 0 || entries.length === 0) {
+        // 空文件 / 损坏文件与解析错误走同一条收尾：提示 + 复位 busy，不会停在「正在读取文件…」
+        if (errorText.length > 0 || !entries || entries.length === 0) {
             statusFailed = true
-            statusMessage = errorText.length > 0 ? errorText : "没有从文件里读到名单"
+            statusMessage = errorText.length > 0
+                            ? "导入失败：" + errorText
+                            : "文件为空或格式错误，没有读到名单"
             statusTimer.restart()
             return
         }
@@ -110,8 +134,23 @@ Item {
         }
 
         function onRosterImportFinished(requestId, entries, errorText) {
-            if (requestId === "roster")
+            if (requestId === page.importRequestId)
                 page.finishRosterImport(entries, String(errorText))
+        }
+    }
+
+    // 兜底看门狗：正常路径后端必定发完成信号；万一工作线程卡住，也不能让按钮永远停在「读取中…」
+    Timer {
+        id: importWatchdog
+        interval: 15000
+        repeat: false
+        onTriggered: {
+            if (!page.importBusy)
+                return
+            page.importBusy = false
+            page.statusFailed = true
+            page.statusMessage = "读取超时，文件可能损坏或过大，请重试"
+            statusTimer.restart()
         }
     }
 
@@ -219,10 +258,12 @@ Item {
             spacing: 0
             cacheBuffer: 2000
             boundsBehavior: Flickable.StopAtBounds
+            // delegate 全部字段都来自 model，无 index 残留状态，可安全复用行对象
+            reuseItems: true
             model: page.participants
 
-            ScrollBar.vertical: ScrollBar {
-                policy: ScrollBar.AlwaysOff
+            ScrollBar.vertical: AppScrollBar {
+                policy: ScrollBar.AsNeeded
             }
 
             delegate: ListRow {
@@ -230,6 +271,8 @@ Item {
 
                 height: 72
                 first: index === 0
+                // 整行有开关/删除按钮，不整行点击，但悬停给一层浅色反馈
+                hoverable: true
                 opacity: modelData.enabled ? 1.0 : 0.55
 
                 Behavior on opacity {
@@ -254,7 +297,7 @@ Item {
 
                         Text {
                             anchors.centerIn: parent
-                            text: page.initialOf(modelData.name)
+                            text: modelData.initial
                             color: Theme.primary
                             font.family: Theme.fontFamily
                             font.pixelSize: 17
@@ -269,7 +312,7 @@ Item {
 
                         Text {
                             width: parent.width
-                            text: page.displayName(modelData.name)
+                            text: modelData.displayName
                             color: Theme.textPrimary
                             font.family: Theme.fontFamily
                             font.pixelSize: Theme.fontBody
@@ -279,7 +322,7 @@ Item {
 
                         Text {
                             width: parent.width
-                            text: page.subtitleFor(modelData)
+                            text: modelData.subtitle
                             color: Theme.textSecondary
                             font.family: Theme.fontFamily
                             font.pixelSize: Theme.fontBody
@@ -434,16 +477,8 @@ Item {
         background: Rectangle {
             radius: Theme.radiusCard
             color: Theme.surface
-
-            layer.enabled: true
-            layer.effect: MultiEffect {
-                shadowEnabled: true
-                shadowColor: Theme.withAlpha(Theme.maskBase, 0.18)
-                shadowBlur: 0.65
-                shadowVerticalOffset: 12
-                shadowHorizontalOffset: 0
-                autoPaddingEnabled: true
-            }
+            border.width: 1
+            border.color: Theme.hairline
         }
 
         contentItem: Column {

@@ -1,6 +1,4 @@
 import QtQuick
-import QtQuick.Controls
-import QtQuick.Effects
 import QtQuick.Window
 
 import ".."
@@ -128,8 +126,12 @@ Item {
 
     readonly property bool multi: winnerNames.length > 1
     readonly property int columns: winnerNames.length <= 4 ? 2 : 3
-    readonly property int rows: multi ? Math.ceil(winnerNames.length / columns) : 1
     readonly property string firstWinner: winnerNames.length > 0 ? winnerNames[0] : ""
+    // 标题文案与彩带色板抽成常量：避免 delegate 内重复拼接字符串 / 每次求值重建数组
+    readonly property string titleLabel: multi
+                                        ? "共 " + winnerNames.length + " 位被选中"
+                                        : "已 被 选 中"
+    readonly property var confettiColors: ["#3B8BF6", "#2ED4A5", "#FFD600", "#FF6D00", "#F54A45", "#B36BFF"]
 
     opacity: opened ? 1.0 : 0.0
     visible: opacity > 0.001
@@ -242,13 +244,15 @@ Item {
                     height: 18
                     radius: 1.5
                     transformOrigin: Item.Center
-                    color: ["#3B8BF6", "#2ED4A5", "#FFD600", "#FF6D00", "#F54A45", "#B36BFF"][index % 6]
+                    color: resultCard.confettiColors[index % 6]
 
                     // 横向飘移
                     property real drift: 0
                     transform: Translate { x: ribbon.drift }
 
-                    NumberAnimation on y {
+                    // 90 条彩带 × 约 2.6s：y 位移交给渲染线程，
+                    // 避免贺卡弹出这一帧最忙的时候主线程每帧写 90 次属性
+                    YAnimator on y {
                         running: true
                         from: -24
                         to: confettiField.height + 40
@@ -287,16 +291,7 @@ Item {
         }
     }
 
-    // 贺卡外投影（独立一层，避免整张贺卡 layer 后内容在软件渲染下丢失）
-    CardShadowBehind {
-        z: 0
-        target: card
-        shadowBlur: 0.75
-        shadowOffsetY: 18
-        shadowColor: Theme.withAlpha(Theme.maskBase, 0.22)
-    }
-
-    // 贺卡
+    // 贺卡：纯白大圆角 + 1px 发丝描边（不再叠投影层，避免整层重合成掉帧）
     Rectangle {
         id: card
 
@@ -310,6 +305,8 @@ Item {
         height: Math.min(resultCard.height - 48, Math.max(320, contentHeight))
         radius: Theme.radiusDialog
         color: Theme.surface
+        border.width: 1
+        border.color: Theme.hairline
         scale: resultCard.opened ? 1.0 : 0.96
 
         Behavior on scale {
@@ -331,9 +328,7 @@ Item {
             anchors.top: parent.top
             anchors.topMargin: 28
             anchors.horizontalCenter: parent.horizontalCenter
-            text: resultCard.multi
-                  ? "共 " + resultCard.winnerNames.length + " 位被选中"
-                  : "已 被 选 中"
+            text: resultCard.titleLabel
             color: Theme.primary
             font.family: Theme.fontFamily
             font.pixelSize: Theme.fontMicro
@@ -460,7 +455,7 @@ Item {
 
                     Text {
                         anchors.centerIn: parent
-                        text: resultCard.speechBusy ? "AI 正在撰写…" : "AI 撰写颁奖词"
+                        text: resultCard.speechBusy ? "取消" : "AI 撰写颁奖词"
                         color: Theme.primary
                         font.family: Theme.fontFamily
                         font.pixelSize: Theme.fontCaption
@@ -472,7 +467,12 @@ Item {
                         anchors.fill: parent
                         hoverEnabled: true
                         cursorShape: Qt.PointingHandCursor
-                        onClicked: resultCard.requestSpeech()
+                        onClicked: {
+                            if (resultCard.speechBusy)
+                                backendBridge.aiManager.abort()
+                            else
+                                resultCard.requestSpeech()
+                        }
                     }
                 }
 
@@ -555,8 +555,9 @@ Item {
             ctx.clearRect(0, 0, width, height)
 
             var size = fontPixelSize
-            var font = "bold " + size + "px sans-serif"
-            ctx.font = font
+            // 测量与绘制必须使用同一字体：原来先用 sans-serif 量宽、再用 Theme.fontFamily 绘制，
+            // 长名字会按偏窄的度量判定“放得下”，实际绘制时溢出卡片
+            ctx.font = "bold " + size + "px '" + Theme.fontFamily + "'"
 
             while (ctx.measureText(text).width > width - 12 && size > 12) {
                 size -= 2
@@ -591,7 +592,7 @@ Item {
         enabled: true
         opacity: enabled ? 1.0 : 0.45
         scale: mouse.pressed && enabled
-               ? 0.95
+               ? 0.96
                : (mouse.containsMouse && enabled ? 1.02 : 1.0)
 
         Behavior on opacity {
@@ -601,37 +602,11 @@ Item {
             }
         }
 
+        // 按压/悬停缩放（0.96 / 1.02 ↔ 1.0）：跨度 <6%，交给渲染线程
         Behavior on scale {
-            NumberAnimation {
+            ScaleAnimator {
                 duration: Theme.durationFast
                 easing.type: Easing.OutCubic
-            }
-        }
-
-        Rectangle {
-            id: buttonShadowSource
-            anchors.fill: parent
-            radius: height / 2
-            gradient: Gradient {
-                orientation: Gradient.Horizontal
-                GradientStop {
-                    position: 0.0
-                    color: button.primary ? Theme.primary : Theme.surface
-                }
-                GradientStop {
-                    position: 1.0
-                    color: button.primary ? Theme.primaryEnd : Theme.surface
-                }
-            }
-
-            layer.enabled: button.primary
-            layer.effect: MultiEffect {
-                shadowEnabled: true
-                shadowColor: Theme.withAlpha(Theme.primary, 0.22)
-                shadowBlur: 0.55
-                shadowVerticalOffset: 6
-                shadowHorizontalOffset: 0
-                autoPaddingEnabled: true
             }
         }
 
@@ -663,8 +638,9 @@ Item {
                      ? (button.primary ? 0.10 : 0.45)
                      : 0.0
 
+            // 悬停高光：底色固定、只有 opacity 在动，可交给渲染线程
             Behavior on opacity {
-                NumberAnimation {
+                OpacityAnimator {
                     duration: Theme.durationFast
                     easing.type: Easing.OutCubic
                 }

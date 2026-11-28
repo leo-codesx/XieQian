@@ -1,7 +1,6 @@
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
-import QtQuick.Effects
 
 import ".."
 import "../components"
@@ -21,7 +20,20 @@ Item {
     readonly property int recordCount: records.length
 
     function refresh() {
-        records = backendBridge.getHistory()
+        var source = backendBridge.getHistory()
+        var decorated = []
+
+        // 头像首字在刷数据时算好一次，delegate 只读字段，滚动/重建行不再调用 JS 函数
+        for (var i = 0; i < source.length; ++i) {
+            var item = source[i]
+            decorated.push({
+                "name": item.name,
+                "time": item.time,
+                "initial": initialOf(item.name)
+            })
+        }
+
+        records = decorated
     }
 
     function initialOf(name) {
@@ -152,8 +164,8 @@ Item {
             boundsBehavior: Flickable.StopAtBounds
             model: page.records
 
-            ScrollBar.vertical: ScrollBar {
-                policy: ScrollBar.AlwaysOff
+            ScrollBar.vertical: AppScrollBar {
+                policy: ScrollBar.AsNeeded
             }
 
             add: Transition {
@@ -179,16 +191,30 @@ Item {
                 width: ListView.view ? ListView.view.width : 0
                 height: 68
                 radius: Theme.radiusListCard
-                color: Theme.surface
-                // 去掉列表项的 MultiEffect 阴影：改为 1px 描边，滚动更轻
+                color: cardHover.hovered ? Theme.surfaceHover : Theme.surface
+                // 1px 描边替代投影：列表滚动时不再额外开图层
                 border.width: 1
-                border.color: Theme.withAlpha(Theme.maskBase, 0.05)
+                border.color: cardHover.hovered
+                              ? Theme.borderStrong
+                              : Theme.withAlpha(Theme.maskBase, 0.05)
 
-                MouseArea {
-                    id: cardMouse
-                    anchors.fill: parent
-                    hoverEnabled: true
-                    cursorShape: Qt.ArrowCursor
+                // 悬停跟踪：卡片无点击行为，只用 HoverHandler 做视觉反馈
+                HoverHandler {
+                    id: cardHover
+                }
+
+                Behavior on color {
+                    ColorAnimation {
+                        duration: Theme.durationFast
+                        easing.type: Easing.OutCubic
+                    }
+                }
+
+                Behavior on border.color {
+                    ColorAnimation {
+                        duration: Theme.durationFast
+                        easing.type: Easing.OutCubic
+                    }
                 }
 
                 // 左侧渐变竖线，给单调的卡片一条视觉引导
@@ -221,7 +247,7 @@ Item {
 
                         Text {
                             anchors.centerIn: parent
-                            text: page.initialOf(modelData.name)
+                            text: modelData.initial
                             color: Theme.primary
                             font.family: Theme.fontFamily
                             font.pixelSize: 16
@@ -401,16 +427,8 @@ Item {
         background: Rectangle {
             radius: Theme.radiusCard
             color: Theme.surface
-
-            layer.enabled: true
-            layer.effect: MultiEffect {
-                shadowEnabled: true
-                shadowColor: Theme.withAlpha(Theme.maskBase, 0.18)
-                shadowBlur: 0.65
-                shadowVerticalOffset: 12
-                shadowHorizontalOffset: 0
-                autoPaddingEnabled: true
-            }
+            border.width: 1
+            border.color: Theme.hairline
         }
 
         contentItem: Column {
@@ -478,7 +496,7 @@ Item {
 
         width: 92
         height: 40
-        scale: mouse.pressed ? 0.95 : (mouse.containsMouse ? 1.02 : 1.0)
+        scale: mouse.pressed ? 0.96 : (mouse.containsMouse ? 1.02 : 1.0)
 
         Behavior on scale {
             NumberAnimation {

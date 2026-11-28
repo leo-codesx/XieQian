@@ -1,5 +1,4 @@
 import QtQuick
-import QtQuick.Layouts
 
 import ".."
 
@@ -16,6 +15,8 @@ Item {
     property int count: 1
     property int selected: 0
     property bool dynamicHint: false
+    // 防连点：apply 会写 Config 表，淡出期间遮罩仍可点击，重复点击会重复落盘
+    property bool applying: false
 
     anchors.fill: parent
     visible: opacity > 0.001
@@ -38,6 +39,7 @@ Item {
         count = Math.max(1, Math.min(10, backendBridge.drawCount))
         selected = Math.max(0, Math.min(2, backendBridge.drawStrategy))
         dynamicHint = backendBridge.dynamicWeights
+        applying = false
         opened = true
     }
 
@@ -46,6 +48,10 @@ Item {
     }
 
     function apply() {
+        // 一次打开只允许提交一次
+        if (applying)
+            return
+        applying = true
         backendBridge.updateDrawSettings(count, selected)
         close()
     }
@@ -75,6 +81,8 @@ Item {
         height: body.implicitHeight + 56
         radius: Theme.radiusDialog
         color: Theme.surface
+        border.width: 1
+        border.color: Theme.hairline
         scale: dialogRoot.opened ? 1.0 : 0.96
 
         Behavior on scale {
@@ -318,8 +326,9 @@ Item {
         height: 42
         scale: mouse.pressed ? 0.96 : 1.0
 
+        // 按压缩放：跨度 4%，交给渲染线程
         Behavior on scale {
-            NumberAnimation {
+            ScaleAnimator {
                 duration: Theme.durationFast
                 easing.type: Easing.OutCubic
             }
@@ -339,8 +348,9 @@ Item {
             color: action.primary ? Theme.white : Theme.primarySoft
             opacity: mouse.containsMouse ? (action.primary ? 0.12 : 0.55) : 0.0
 
+            // 悬停高光：底色固定、只有 opacity 在动，可交给渲染线程
             Behavior on opacity {
-                NumberAnimation {
+                OpacityAnimator {
                     duration: Theme.durationFast
                     easing.type: Easing.OutCubic
                 }

@@ -21,6 +21,7 @@ struct Participant {
 [[nodiscard]] std::string participantId(const Participant &participant);
 
 // 动态权重：baseWeight * exp(-drawCount / 3) * max(0.1, 1 - streak * 0.2)
+// 非法输入（负权重 / NaN / Inf / 极端 drawCount）只返回有限非负值，不产生 NaN/Inf。
 [[nodiscard]] double dynamicWeight(const Participant &participant);
 
 class Roster
@@ -30,6 +31,7 @@ public:
     void add(std::string name, bool enabled = true);
     void clear();
 
+    // 下标越界时静默忽略（不抛异常）；非法权重（负数 / NaN / Inf）按 0 存储。
     void setEnabled(std::size_t index, bool enabled);
     void setWeight(std::size_t index, double weight);
 
@@ -37,6 +39,7 @@ public:
     bool removeAt(std::size_t index);
 
     [[nodiscard]] std::size_t size() const;
+    // 越界时返回静态空参与者（name 为空），不抛 std::out_of_range。
     [[nodiscard]] const Participant &at(std::size_t index) const;
     [[nodiscard]] std::vector<Participant> enabledParticipants() const;
 

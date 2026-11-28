@@ -1,29 +1,19 @@
 import QtQuick
-import QtQuick.Effects
 
 import ".."
 
 /*!
-    卡片内部的柔和投影层。
-    放在卡片 Rectangle 内、内容之前，z = -1；
-    白色源与卡片同色，因此即使阴影效果降级也不会破坏卡片底色。
+    卡片底层的发丝描边层。
+    放在卡片 Rectangle 内、内容之前，z = -1；与卡片同色同圆角，
+    只勾 1px hairline 边框，不再用投影滤镜（软件渲染下整层合成会掉帧）。
 */
 Rectangle {
     anchors.fill: parent
-    anchors.margins: 1
-    radius: Math.max(0, (parent && parent.radius !== undefined
-                         ? parent.radius
-                         : Theme.radiusListCard) - 1)
+    radius: parent && parent.radius !== undefined
+            ? parent.radius
+            : Theme.radiusListCard
     color: Theme.surface
+    border.width: 1
+    border.color: Theme.hairline
     z: -1
-
-    layer.enabled: true
-    layer.effect: MultiEffect {
-        shadowEnabled: true
-        shadowColor: Theme.shadowColor
-        shadowBlur: 0.55
-        shadowVerticalOffset: 3
-        shadowHorizontalOffset: 0
-        autoPaddingEnabled: true
-    }
 }

@@ -339,11 +339,72 @@ ApplicationWindow {
         }
 
         // ─────────────────────────────────────────────────────────
+        // 系统盘警示：数据目录回退到系统盘时提示“还原卡会清空数据”
+        // 横幅只在内容区宽度上展开，不覆盖侧边栏与标题栏
+        // ─────────────────────────────────────────────────────────
+        Rectangle {
+            id: restoreGuardBanner
+
+            visible: backendBridge.dataPathWarning
+            anchors.top: titleBar.bottom
+            anchors.left: sidebar.right
+            anchors.right: parent.right
+            height: visible ? 48 : 0
+            color: Theme.warningSoft
+            z: 15
+            clip: true
+
+            Rectangle {
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.bottom: parent.bottom
+                height: 1
+                color: Theme.withAlpha(Theme.warning, 0.35)
+            }
+
+            Rectangle {
+                id: restoreGuardMarker
+
+                width: 18
+                height: 18
+                radius: width / 2
+                anchors.left: parent.left
+                anchors.leftMargin: 20
+                anchors.verticalCenter: parent.verticalCenter
+                color: Theme.warning
+
+                Text {
+                    anchors.centerIn: parent
+                    text: "!"
+                    color: Theme.textInverse
+                    font.family: Theme.fontFamily
+                    font.pixelSize: Theme.fontCaption
+                    font.weight: Font.Bold
+                }
+            }
+
+            Text {
+                id: restoreGuardText
+
+                anchors.left: restoreGuardMarker.right
+                anchors.leftMargin: 10
+                anchors.right: parent.right
+                anchors.rightMargin: 20
+                anchors.verticalCenter: parent.verticalCenter
+                text: "当前数据保存于系统盘，可能被还原卡清空。请使用桌面上的“防还原启动”脚本。"
+                color: Theme.textPrimary
+                font.family: Theme.fontFamily
+                font.pixelSize: Theme.fontCaption
+                wrapMode: Text.WordWrap
+            }
+        }
+
+        // ─────────────────────────────────────────────────────────
         // 内容区
         // ─────────────────────────────────────────────────────────
         Item {
             id: contentArea
-            anchors.top: titleBar.bottom
+            anchors.top: restoreGuardBanner.visible ? restoreGuardBanner.bottom : titleBar.bottom
             anchors.left: sidebar.right
             anchors.right: parent.right
             anchors.bottom: parent.bottom
@@ -651,11 +712,14 @@ ApplicationWindow {
                         mipmap: true
                         scale: 1.0
 
-                        NumberAnimation on scale {
+                        // 只跑一次的入场缩放：顶层独立 Animator，插值在渲染线程完成，结束时回写 scale
+                        ScaleAnimator {
+                            target: splashLogo
                             from: 0.94
                             to: 1.0
                             duration: 760
                             easing.type: Easing.OutCubic
+                            running: true
                         }
                     }
                 }
@@ -765,10 +829,12 @@ ApplicationWindow {
             onTriggered: splashFadeOut.start()
         }
 
-        NumberAnimation {
+        // 启动页淡出：顶层、独立触发（Timer 里 start()），结束值淡出完成后才回写；
+        // 期间没有别的绑定读 splashScreen.opacity（visible 是常量 true），可安全走渲染线程。
+        OpacityAnimator {
             id: splashFadeOut
             target: splashScreen
-            property: "opacity"
+            from: 1.0
             to: 0.0
             duration: 420
             easing.type: Easing.OutCubic
@@ -1041,8 +1107,9 @@ ApplicationWindow {
 
         opacity: enabled ? 1.0 : 0.42
 
+        // 锁定/解锁导航时的变暗只改观感，中间值没有别的绑定读取 → 渲染线程 Animator
         Behavior on opacity {
-            NumberAnimation {
+            OpacityAnimator {
                 duration: Theme.durationFast
                 easing.type: Easing.OutCubic
             }
@@ -1069,7 +1136,7 @@ ApplicationWindow {
             }
 
             Behavior on scale {
-                NumberAnimation {
+                ScaleAnimator {
                     duration: Theme.durationFast
                     easing.type: Easing.OutCubic
                 }
@@ -1138,8 +1205,9 @@ ApplicationWindow {
 
         opacity: enabled ? 1.0 : 0.4
 
+        // 抽奖锁定/解锁标题栏按钮时的变暗 → 渲染线程 Animator
         Behavior on opacity {
-            NumberAnimation {
+            OpacityAnimator {
                 duration: Theme.durationFast
                 easing.type: Easing.OutCubic
             }
@@ -1162,7 +1230,7 @@ ApplicationWindow {
             }
 
             Behavior on scale {
-                NumberAnimation {
+                ScaleAnimator {
                     duration: Theme.durationFast
                     easing.type: Easing.OutCubic
                 }

@@ -19,6 +19,8 @@ Item {
     // 滑块位置与轨道颜色共用这个 0..1 进度，弹簧动效只挂在进度上
     property real progress: checked ? 1.0 : 0.0
 
+    // 保留 SpringAnimation：Animator 家族没有弹簧曲线；且滑块 x 与轨道颜色都派生自 progress，
+    // 改用 XAnimator 会破坏这个单一数据源（轨道颜色将无法与滑块同步）。
     Behavior on progress {
         SpringAnimation {
             spring: 2.2
@@ -51,7 +53,7 @@ Item {
         width: 27
         height: 27
         radius: width / 2
-        color: "#1F000000"
+        color: Theme.shadowColorStrong
     }
 
     Rectangle {

@@ -48,6 +48,9 @@ Item {
         target.forceActiveFocus()
     }
 
+    // 整体退格的单位表：提到属性上，避免每次退格都新建数组
+    readonly property var backspaceUnits: ["sin(", "cos(", "tan(", "ln(", "log(", "abs(", "sqrt(", "pi"]
+
     // 函数名与常量整体删除，其余字符逐个删除
     function backspace() {
         if (!target)
@@ -58,7 +61,7 @@ Item {
             return
 
         var content = String(target.text)
-        var units = ["sin(", "cos(", "tan(", "ln(", "log(", "abs(", "sqrt(", "pi"]
+        var units = root.backspaceUnits
         var start = position - 1
 
         for (var i = 0; i < units.length; ++i) {

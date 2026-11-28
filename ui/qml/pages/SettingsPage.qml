@@ -1,7 +1,5 @@
 import QtQuick
 import QtQuick.Controls
-import QtQuick.Layouts
-import QtQuick.Effects
 import QtQuick.Window
 
 import ".."
@@ -20,7 +18,9 @@ Item {
     property string pendingRestorePath: ""
     property string restoreError: ""
     property string developerError: ""
-    property bool aiConfigured: backendBridge.hasAIConfig()
+    // 注意：hasAIConfig() 是后端可调用函数（没有 NOTIFY 依赖），
+    // 不能用绑定自动追踪，改为初始化 + onAiConfigChanged 里主动赋值，避免“绑定+命令式回写”混用。
+    property bool aiConfigured: false
     readonly property string developerPassword: "LuvXcm080511"
 
     function reloadAIConfig() {
@@ -62,7 +62,10 @@ Item {
         page.showToast("配置已保存")
     }
 
-    Component.onCompleted: reloadAIConfig()
+    Component.onCompleted: {
+        page.aiConfigured = backendBridge.hasAIConfig()
+        reloadAIConfig()
+    }
 
     Connections {
         target: backendBridge
@@ -115,8 +118,8 @@ Item {
             boundsBehavior: Flickable.StopAtBounds
             flickDeceleration: 2600
 
-            ScrollBar.vertical: ScrollBar {
-                policy: ScrollBar.AlwaysOff
+            ScrollBar.vertical: AppScrollBar {
+                policy: ScrollBar.AsNeeded
             }
 
             Column {
@@ -278,7 +281,7 @@ Item {
                         FieldRow {
                             id: modelRow
                             label: "模型"
-                            placeholder: "deepseek-flash"
+                            placeholder: "deepseek-chat"
                             maximumLength: 128
                         }
                     }
@@ -406,16 +409,8 @@ Item {
         background: Rectangle {
             radius: Theme.radiusDialog
             color: Theme.surface
-
-            layer.enabled: true
-            layer.effect: MultiEffect {
-                shadowEnabled: true
-                shadowColor: Theme.withAlpha(Theme.maskBase, 0.22)
-                shadowBlur: 0.7
-                shadowVerticalOffset: 16
-                shadowHorizontalOffset: 0
-                autoPaddingEnabled: true
-            }
+            border.width: 1
+            border.color: Theme.hairline
         }
 
         contentItem: Column {
@@ -608,16 +603,8 @@ Item {
         background: Rectangle {
             radius: Theme.radiusDialog
             color: Theme.surface
-
-            layer.enabled: true
-            layer.effect: MultiEffect {
-                shadowEnabled: true
-                shadowColor: Theme.withAlpha(Theme.maskBase, 0.22)
-                shadowBlur: 0.7
-                shadowVerticalOffset: 16
-                shadowHorizontalOffset: 0
-                autoPaddingEnabled: true
-            }
+            border.width: 1
+            border.color: Theme.hairline
         }
 
         contentItem: Column {
@@ -716,16 +703,8 @@ Item {
         background: Rectangle {
             radius: Theme.radiusDialog
             color: Theme.surface
-
-            layer.enabled: true
-            layer.effect: MultiEffect {
-                shadowEnabled: true
-                shadowColor: Theme.withAlpha(Theme.maskBase, 0.22)
-                shadowBlur: 0.7
-                shadowVerticalOffset: 16
-                shadowHorizontalOffset: 0
-                autoPaddingEnabled: true
-            }
+            border.width: 1
+            border.color: Theme.hairline
         }
 
         contentItem: Column {
@@ -799,16 +778,8 @@ Item {
         background: Rectangle {
             radius: Theme.radiusDialog
             color: Theme.surface
-
-            layer.enabled: true
-            layer.effect: MultiEffect {
-                shadowEnabled: true
-                shadowColor: Theme.withAlpha(Theme.maskBase, 0.22)
-                shadowBlur: 0.7
-                shadowVerticalOffset: 16
-                shadowHorizontalOffset: 0
-                autoPaddingEnabled: true
-            }
+            border.width: 1
+            border.color: Theme.hairline
         }
 
         contentItem: Column {
@@ -899,8 +870,6 @@ Item {
         font.pixelSize: Theme.fontCaption
     }
 
-    // ─────────────────────────────────────────────────────────────
-    // 开关行
     // ─────────────────────────────────────────────────────────────
     // 输入行：左侧标题，右侧浅灰圆角输入框
     // ─────────────────────────────────────────────────────────────
@@ -1008,8 +977,9 @@ Item {
             font.pixelSize: Theme.fontBody
             opacity: rowMouse.pressed ? 0.55 : 1.0
 
+            // 透明度只服务按压反馈，没有别的绑定读中间值 → 渲染线程 Animator
             Behavior on opacity {
-                NumberAnimation {
+                OpacityAnimator {
                     duration: Theme.durationFast
                     easing.type: Easing.OutCubic
                 }
@@ -1037,34 +1007,15 @@ Item {
 
         scale: mouse.pressed ? 0.96 : 1.0
 
+        // 按压回弹只影响观感 → 渲染线程 Animator
         Behavior on scale {
-            NumberAnimation {
+            ScaleAnimator {
                 duration: Theme.durationFast
                 easing.type: Easing.OutCubic
             }
         }
 
         Rectangle {
-            id: buttonShadow
-
-            anchors.fill: parent
-            radius: Theme.radiusButton
-            gradient: Theme.primaryGradient
-
-            layer.enabled: true
-            layer.effect: MultiEffect {
-                shadowEnabled: true
-                shadowColor: Theme.withAlpha(Theme.primary, 0.28)
-                shadowBlur: 0.6
-                shadowVerticalOffset: 6
-                shadowHorizontalOffset: 0
-                autoPaddingEnabled: true
-            }
-        }
-
-        Rectangle {
-            id: buttonBody
-
             anchors.fill: parent
             radius: Theme.radiusButton
             gradient: Theme.primaryGradient
@@ -1101,6 +1052,16 @@ Item {
         property bool strong: false
         property bool destructive: false
         signal clicked()
+
+        // 主操作与危险操作按下时轻微回弹；取消不缩放，避免整行一起抖
+        scale: (button.strong || button.destructive) && mouse.pressed ? 0.96 : 1.0
+
+        Behavior on scale {
+            ScaleAnimator {
+                duration: Theme.durationFast
+                easing.type: Easing.OutCubic
+            }
+        }
 
         Rectangle {
             anchors.fill: parent

@@ -21,9 +21,34 @@ Item {
     property string statusMessage: ""
     property bool statusFailed: false
     property bool ocrBusy: false
+    // 记录识别起始时间：连点「取消识别」不会把刚发起的请求立刻中断
+    property double ocrStartedAt: 0
+    // 重置状态是写库操作，冷却期内忽略重复点击
+    property bool resetCooldown: false
 
+    // 首字与「已抽中/连中」副标题在刷数据时算好一次，
+    // delegate 只读现成字段，列表重建/滚动时不再做字符串拼接
     function refresh() {
-        participants = backendBridge.getParticipantsWithStatus()
+        var source = backendBridge.getParticipantsWithStatus()
+        var decorated = []
+
+        for (var i = 0; i < source.length; ++i) {
+            var item = source[i]
+            var statusText = "已抽中 " + item.drawCount + " 次 · 连中 "
+                             + item.streak + " 次" + (item.enabled ? "" : " · 已停用")
+            decorated.push({
+                "id": item.id,
+                "name": item.name,
+                "weight": item.weight,
+                "enabled": item.enabled,
+                "drawCount": item.drawCount,
+                "streak": item.streak,
+                "initial": item.name.length > 0 ? item.name.charAt(0) : "?",
+                "statusText": statusText
+            })
+        }
+
+        participants = decorated
     }
 
     function goBack() {
@@ -45,12 +70,18 @@ Item {
             return
 
         ocrBusy = true
+        ocrStartedAt = Date.now()
         statusFailed = false
         statusMessage = "AI 正在读取成绩单…"
         backendBridge.aiManager.ocrScoresFromImage(path)
     }
 
     function resetDrawState() {
+        if (resetCooldown)
+            return
+
+        resetCooldown = true
+        resetTimer.restart()
         backendBridge.resetDrawStats()
         statusFailed = false
         statusMessage = "已清空所有人的抽取记录与权重计数"
@@ -98,6 +129,13 @@ Item {
 
         function onOcrScoresReady(entries) {
             page.ocrBusy = false
+            // 空图片 / 乱码图片：不调 applyScoreWeights，明确提示后结束 loading
+            if (!entries || entries.length === 0) {
+                page.statusFailed = true
+                page.statusMessage = "成绩单为空或格式错误，没有识别到姓名与分数"
+                return
+            }
+
             var updated = backendBridge.applyScoreWeights(entries)
             page.statusFailed = updated === 0
             page.statusMessage = updated > 0
@@ -121,6 +159,13 @@ Item {
             page.statusMessage = ""
             aiKeyDialog.open()
         }
+    }
+
+    Timer {
+        id: resetTimer
+        interval: 300
+        repeat: false
+        onTriggered: page.resetCooldown = false
     }
 
     Item {
@@ -242,9 +287,17 @@ Item {
                         width: 170
                         height: 42
                         primary: true
-                        text: page.ocrBusy ? "识别中…" : "从成绩单调权"
-                        enabled: !page.ocrBusy
-                        onClicked: page.adjustFromScoreSheet()
+                        // 识别中时改为「取消识别」，忙时仍可点击以中断在途请求
+                        text: page.ocrBusy ? "取消识别" : "从成绩单调权"
+                        onClicked: {
+                            // 连点防御：双击的第二下不能把刚发起的识别立刻取消
+                            if (page.ocrBusy) {
+                                if (Date.now() - page.ocrStartedAt >= 800)
+                                    backendBridge.aiManager.abort()
+                            } else {
+                                page.adjustFromScoreSheet()
+                            }
+                        }
                     }
 
                     DevButton {
@@ -252,6 +305,7 @@ Item {
                         width: 124
                         height: 42
                         text: "重置状态"
+                        enabled: !page.resetCooldown
                         onClicked: page.resetDrawState()
                     }
 
@@ -296,7 +350,6 @@ Item {
                         }
 
                         Text {
-                            Layout.fillWidth: true
                             text: backendBridge.databasePath.length > 0
                                   ? backendBridge.databasePath : "（尚未确定）"
                             color: Theme.textSecondary
@@ -343,8 +396,8 @@ Item {
             boundsBehavior: Flickable.StopAtBounds
             model: page.participants
 
-            ScrollBar.vertical: ScrollBar {
-                policy: ScrollBar.AlwaysOff
+            ScrollBar.vertical: AppScrollBar {
+                policy: ScrollBar.AsNeeded
             }
 
             delegate: Rectangle {
@@ -373,7 +426,7 @@ Item {
 
                         Text {
                             anchors.centerIn: parent
-                            text: modelData.name.length > 0 ? modelData.name.charAt(0) : "?"
+                            text: modelData.initial
                             color: Theme.primary
                             font.family: Theme.fontFamily
                             font.pixelSize: 16
@@ -398,9 +451,7 @@ Item {
 
                         Text {
                             width: parent.width
-                            text: "已抽中 " + modelData.drawCount + " 次 · 连中 "
-                                  + modelData.streak + " 次"
-                                  + (modelData.enabled ? "" : " · 已停用")
+                            text: modelData.statusText
                             color: Theme.textSecondary
                             font.family: Theme.fontFamily
                             font.pixelSize: Theme.fontCaption
@@ -562,6 +613,16 @@ Item {
                 width: parent.width
                 height: 52
 
+                // 对话框主操作：按下轻微回弹
+                scale: dismissMouse.pressed ? 0.96 : 1.0
+
+                Behavior on scale {
+                    NumberAnimation {
+                        duration: Theme.durationFast
+                        easing.type: Easing.OutCubic
+                    }
+                }
+
                 Text {
                     anchors.centerIn: parent
                     text: "知道了"
@@ -572,6 +633,8 @@ Item {
                 }
 
                 MouseArea {
+                    id: dismissMouse
+
                     anchors.fill: parent
                     cursorShape: Qt.PointingHandCursor
                     onClicked: dynamicWeightDialog.close()

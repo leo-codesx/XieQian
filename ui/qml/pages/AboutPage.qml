@@ -1,9 +1,9 @@
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
-import QtQuick.Effects
 
 import ".."
+import "../components"
 
 /*!
     关于页。
@@ -157,8 +157,8 @@ Item {
                     boundsBehavior: Flickable.StopAtBounds
                     flickDeceleration: 2600
 
-                    ScrollBar.vertical: ScrollBar {
-                        policy: ScrollBar.AlwaysOff
+                    ScrollBar.vertical: AppScrollBar {
+                        policy: ScrollBar.AsNeeded
                     }
 
                     Column {
@@ -173,8 +173,8 @@ Item {
                             height: 132
                             radius: Theme.radiusCard
                             color: Theme.surface
-
-                            CardShadowLight {}
+                            border.width: 1
+                            border.color: Theme.hairline
 
                             Row {
                                 anchors.fill: parent
@@ -380,8 +380,8 @@ Item {
                             height: detailColumn.height
                             radius: Theme.radiusCard
                             color: Theme.surface
-
-                            CardShadowLight {}
+                            border.width: 1
+                            border.color: Theme.hairline
 
                             Column {
                                 id: detailColumn
@@ -433,8 +433,8 @@ Item {
                             height: introText.implicitHeight + 36
                             radius: Theme.radiusCard
                             color: Theme.surface
-
-                            CardShadowLight {}
+                            border.width: 1
+                            border.color: Theme.hairline
 
                             Text {
                                 id: introText
@@ -459,29 +459,6 @@ Item {
                     }
                 }
             }
-        }
-    }
-
-    // ─────────────────────────────────────────────────────────────
-    // 卡片投影（关于页只读，不绘制交互态）
-    // ─────────────────────────────────────────────────────────────
-    component CardShadowLight: Rectangle {
-        anchors.fill: parent
-        anchors.margins: 1
-        radius: Math.max(0, (parent && parent.radius !== undefined
-                             ? parent.radius
-                             : Theme.radiusCard) - 1)
-        color: Theme.surface
-        z: -1
-
-        layer.enabled: true
-        layer.effect: MultiEffect {
-            shadowEnabled: true
-            shadowColor: Theme.shadowColor
-            shadowBlur: 0.5
-            shadowVerticalOffset: 3
-            shadowHorizontalOffset: 0
-            autoPaddingEnabled: true
         }
     }
 

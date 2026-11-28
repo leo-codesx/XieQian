@@ -93,5 +93,7 @@ CI_WATCH: <需重点看的测试/编译单元>
 - R0–R11 全部完成（含 R3.1）：设计 token、网络强校验、存储恢复、单实例、计算器、数学键盘、分段渲染/缩放、倒计时、权重与发布准备。
 - R12（V1.2.6）已完成：动态权重取证日志与 O(1) 权重索引、抽奖全零兜底、随机种子时间熵、
   名单解析异步化（QtConcurrent）、单实例唤醒排队激活、渲染路径去后端调用、舞台投影改 1px 描边。
-- 当前版本 1.2.6；README 署名已指向 leo-codesx（`205f7ad`），原发布阻塞项已清除。
-- 发布后核对：`v1.2.6` tag 触发的 `XieQian-Setup-1.2.6.exe` 与 `XieQian-Windows.zip`。
+- 当前版本 1.2.7；README 署名已指向 leo-codesx（`205f7ad`），原发布阻塞项已清除。
+- R13（V1.2.7）已完成：QNetworkReply 析构主动收敛、数据库连接开关顺序、单实例 ACTIVATE 半包排空与唤醒排队、
+  36 处数值动画改 Animator、狂点防护、机房防还原启动器（`scripts/ConfigureDataPath.ps1` + `启动撷签.bat`）。
+- 发布后核对：`v1.2.7` tag 触发的 `XieQian-Setup-1.2.7.exe` 与 `XieQian-Windows.zip`。

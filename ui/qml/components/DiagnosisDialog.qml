@@ -81,6 +81,14 @@ Item {
                     anchors.margins: Theme.space2
                     clip: true
 
+                    // 诊断文本较长时使用全局 4px 悬浮细条，不遮挡内容
+                    ScrollBar.vertical: AppScrollBar {
+                        policy: ScrollBar.AsNeeded
+                    }
+                    ScrollBar.horizontal: AppScrollBar {
+                        policy: ScrollBar.AsNeeded
+                    }
+
                     TextArea {
                         id: diagnosticArea
 

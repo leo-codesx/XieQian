@@ -24,6 +24,9 @@ enum class AiErrorKind {
     Unauthorized,
     Server,
     Parse,
+    // 用户主动取消（abort）：OCR 多步链的后续步骤靠它区分“取消”与“单步失败”，
+    // 避免用户取消后仍把前几遍的旧结果当作识别成功发出去
+    Cancelled,
     Other
 };
 
@@ -32,8 +35,6 @@ struct AiErrorInfo {
     AiErrorKind kind = AiErrorKind::None;
     QString userMessage;
     QString diagnostic;
-
-    [[nodiscard]] bool failed() const { return kind != AiErrorKind::None; }
 };
 
 class AiManager : public QObject
@@ -61,6 +62,10 @@ public:
 
     // 自然语言转函数表达式，结果可直接填进函数图像页
     Q_INVOKABLE void generateFunction(const QString &prompt);
+
+    // 用户点击“取消”：立即 abort 当前在途 QNetworkReply，不再等 30/60 秒超时。
+    // OCR 多步链在任意一步取消，都会走对应 *Failed/ocrFailed 收尾，不会卡住 UI。
+    Q_INVOKABLE void abort();
 
     // 用户配置优先；为空表示未配置，所有 AI 入口都应引导到设置页
     void setApiConfig(const QString &apiKey, const QString &baseUrl, const QString &model);
@@ -92,6 +97,11 @@ private:
     [[nodiscard]] QString effectiveModel() const;
     [[nodiscard]] QString endpointUrl() const;
     [[nodiscard]] bool ensureApiKey();
+    // 入口级网络前置拦截：断网时在读取图片 / base64 / 建 socket 之前就失败，
+    // 避免 AI 按钮点下去先卡十几秒再报超时。
+    [[nodiscard]] bool ensureNetworkOnline();
+    [[nodiscard]] static QString noNetworkMessage();
+    [[nodiscard]] static QString busyMessage();
     [[nodiscard]] static bool isSecureEndpoint(const QUrl &url);
     [[nodiscard]] static QString missingKeyMessage();
     [[nodiscard]] static QVariantList parseScores(const QString &content);
@@ -119,7 +129,11 @@ private:
     std::unique_ptr<QNetworkAccessManager> network_;
     QNetworkInformation::Reachability reachability_ = QNetworkInformation::Reachability::Unknown;
     QString lastDiagnostic_;
+    // 当前在途请求；abort() 用它直接断开连接。finished 回调里同步置空，
+    // 因此不会出现悬空指针。
+    QNetworkReply *activeReply_ = nullptr;
     bool isRequesting_ = false;
+    bool userAborted_ = false;
     QString apiKey_;
     QString baseUrl_;
     QString model_;

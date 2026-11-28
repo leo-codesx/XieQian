@@ -24,6 +24,7 @@ public:
     [[nodiscard]] std::vector<std::string> drawMultiple(const Roster &roster, std::size_t count);
 
     // 按策略从 pool 中抽取至多 count 名，结果互不重复；count 超过池容量时返回整个池。
+    // 无法识别的策略值按 Random 处理；count 非正或池为空时返回空列表，不抛异常。
     [[nodiscard]] std::vector<Participant> draw(const std::vector<Participant> &pool, int count, DrawStrategy strategy);
 
     // 按调用方给出的权重抽取：weights 与 pool 一一对应，缺失或非法权重按 0 处理；

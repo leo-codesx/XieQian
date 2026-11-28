@@ -1,7 +1,6 @@
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
-import QtQuick.Effects
 import QtQuick.Window
 
 import ".."
@@ -27,6 +26,10 @@ Item {
     property bool ocrBusy: false
     // 文件解析在后台线程进行，期间禁止重复发起并给出状态提示
     property bool importBusy: false
+    // 本次导入使用的 requestId：与 RosterPage 的 "roster" 区分开，避免完成信号串台
+    readonly property string importRequestId: "addPage"
+    // 记录本次识别/导入的起始时间：取消按钮在极短时间内连点时不误中断刚发起的请求
+    property double ocrStartedAt: 0
     property string ocrStatus: ""
     property string importMessage: ""
     property bool importFailed: false
@@ -45,9 +48,11 @@ Item {
         return String(optionModel.get(index).text)
     }
 
+    // 选项占位示例上提到页面级只读常量：delegate 每次求值不再重新创建数组
+    readonly property var sampleOptions: ["奶茶", "火锅", "烧烤", "日料", "麻辣烫", "炸鸡", "沙拉", "面条"]
+
     function sampleFor(index) {
-        var samples = ["奶茶", "火锅", "烧烤", "日料", "麻辣烫", "炸鸡", "沙拉", "面条"]
-        return samples[index % samples.length]
+        return sampleOptions[index % sampleOptions.length]
     }
 
     function addOption() {
@@ -190,15 +195,20 @@ Item {
         importBusy = true
         importFailed = false
         importMessage = "正在读取文件…"
-        backendBridge.requestRosterImport(path, "addPage")
+        importWatchdog.restart()
+        backendBridge.requestRosterImport(path, page.importRequestId)
     }
 
     function completeRosterImport(entries, error) {
+        importWatchdog.stop()
         importBusy = false
 
-        if (error.length > 0 || entries.length === 0) {
+        // 损坏 / 空文件与解析错误走同一条收尾：提示 + 复位 busy，绝不留在加载态
+        if (error.length > 0 || !entries || entries.length === 0) {
             importFailed = true
-            importMessage = error.length > 0 ? error : "没有从文件里读到名字，请检查文件内容"
+            importMessage = error.length > 0
+                            ? "导入失败：" + error
+                            : "文件为空或格式错误，没有读到名字"
             return
         }
 
@@ -242,6 +252,7 @@ Item {
         importMessage = ""
         importFailed = false
         ocrBusy = true
+        ocrStartedAt = Date.now()
         ocrStatus = "AI 正在分析数据结构..."
         backendBridge.aiManager.ocrFromImage(path)
     }
@@ -264,8 +275,17 @@ Item {
         }
 
         function onOcrRosterReady(names) {
+            // 只处理本页发起的识别，避免其它页面/在途请求的结果串进来
+            if (!page.ocrBusy)
+                return
             page.ocrBusy = false
             page.ocrStatus = ""
+            // 空图片 / 乱码图片：不静默当成「已在选项中」，明确失败提示后结束 loading
+            if (!names || names.length === 0) {
+                page.importFailed = true
+                page.importMessage = "图片里没有识别到名字，换一张更清晰的截图试试"
+                return
+            }
             page.importFailed = false
             var added = page.appendNamesToOptions(names)
             page.importMessage = added > 0
@@ -295,8 +315,22 @@ Item {
         target: backendBridge
 
         function onRosterImportFinished(requestId, entries, errorText) {
-            if (requestId === "addPage")
+            if (requestId === page.importRequestId)
                 page.completeRosterImport(entries, String(errorText))
+        }
+    }
+
+    // 兜底看门狗：正常路径信号必定回来；万一工作线程异常没发信号，也不能一直卡在「正在读取文件…」
+    Timer {
+        id: importWatchdog
+        interval: 15000
+        repeat: false
+        onTriggered: {
+            if (!page.importBusy)
+                return
+            page.importBusy = false
+            page.importFailed = true
+            page.importMessage = "读取超时，文件可能损坏或过大，请换一份 CSV / TXT 重试"
         }
     }
 
@@ -343,10 +377,6 @@ Item {
             }
         }
 
-        CardShadowBehind {
-            target: card
-        }
-
         Rectangle {
             id: card
             anchors.top: header.bottom
@@ -355,6 +385,8 @@ Item {
             anchors.bottom: parent.bottom
             radius: Theme.radiusCard
             color: Theme.surface
+            border.width: 1
+            border.color: Theme.separator
             clip: true
 
             // ── 表单态 ──
@@ -379,11 +411,8 @@ Item {
                     clip: true
                     boundsBehavior: Flickable.StopAtBounds
 
-                    ScrollBar.vertical: ScrollBar {
-                        width: 6
-                        policy: formFlick.contentHeight > formFlick.height
-                                ? ScrollBar.AsNeeded
-                                : ScrollBar.AlwaysOff
+                    ScrollBar.vertical: AppScrollBar {
+                        policy: ScrollBar.AsNeeded
                     }
 
                     Column {
@@ -396,7 +425,7 @@ Item {
                         Rectangle {
                             width: parent.width
                             height: importColumn.implicitHeight + 32
-                            radius: 12
+                            radius: Theme.radiusCard
                             color: Theme.surfaceAlt
                             border.width: 1
                             border.color: Theme.separator
@@ -441,9 +470,18 @@ Item {
                                     ImportButton {
                                         width: 124
                                         height: 38
-                                        text: page.ocrBusy ? "识别中…" : "图片导入"
-                                        enabled: !page.ocrBusy && !page.importBusy
-                                        onClicked: page.startImageImport()
+                                        // 识别进行中时同一按钮变成「取消识别」，保持可点
+                                        text: page.ocrBusy ? "取消识别" : "图片导入"
+                                        enabled: page.ocrBusy || !page.importBusy
+                                        onClicked: {
+                                            // 连点防御：同一次双击的第二下不能把刚发起的识别立刻取消
+                                            if (page.ocrBusy) {
+                                                if (Date.now() - page.ocrStartedAt >= 800)
+                                                    backendBridge.aiManager.abort()
+                                            } else {
+                                                page.startImageImport()
+                                            }
+                                        }
                                     }
                                 }
 
@@ -455,6 +493,16 @@ Item {
                                     font.family: Theme.fontFamily
                                     font.pixelSize: Theme.fontCaption
                                     elide: Text.ElideRight
+                                }
+
+                                Text {
+                                    width: parent.width
+                                    visible: page.ocrBusy
+                                    text: "识别在后台进行，可随时点击「取消识别」中断"
+                                    color: Theme.textTertiary
+                                    font.family: Theme.fontFamily
+                                    font.pixelSize: Theme.fontMicro
+                                    wrapMode: Text.WordWrap
                                 }
 
                                 Text {
@@ -515,27 +563,8 @@ Item {
                             selectByMouse: true
                             maximumLength: 24
 
-                            background: Rectangle {
-                                radius: 10
-                                color: nameField.activeFocus ? Theme.surface : Theme.surfaceAlt
-                                border.width: nameField.activeFocus ? 1.5 : 1
-                                border.color: nameField.activeFocus
-                                              ? Theme.primary
-                                              : Theme.border
-
-                                Behavior on color {
-                                    ColorAnimation {
-                                        duration: Theme.durationFast
-                                        easing.type: Easing.OutCubic
-                                    }
-                                }
-
-                                Behavior on border.color {
-                                    ColorAnimation {
-                                        duration: Theme.durationFast
-                                        easing.type: Easing.OutCubic
-                                    }
-                                }
+                            background: FieldBackground {
+                                active: nameField.activeFocus
                             }
 
                             onTextEdited: page.errorMessage = ""
@@ -641,27 +670,8 @@ Item {
                                         selectByMouse: true
                                         maximumLength: 16
 
-                                        background: Rectangle {
-                                            radius: 10
-                                            color: optionField.activeFocus ? Theme.surface : Theme.surfaceAlt
-                                            border.width: optionField.activeFocus ? 1.5 : 1
-                                            border.color: optionField.activeFocus
-                                                          ? Theme.primary
-                                                          : Theme.border
-
-                                            Behavior on color {
-                                                ColorAnimation {
-                                                    duration: Theme.durationFast
-                                                    easing.type: Easing.OutCubic
-                                                }
-                                            }
-
-                                            Behavior on border.color {
-                                                ColorAnimation {
-                                                    duration: Theme.durationFast
-                                                    easing.type: Easing.OutCubic
-                                                }
-                                            }
+                                        background: FieldBackground {
+                                            active: optionField.activeFocus
                                         }
 
                                         onTextEdited: {
@@ -747,7 +757,7 @@ Item {
                                           : Theme.border
                             opacity: optionModel.count < page.maxOptions ? 1.0 : 0.55
                             scale: addMouse.pressed
-                                   ? 0.95
+                                   ? 0.96
                                    : (addMouse.containsMouse ? 1.01 : 1.0)
 
                             Behavior on color {
@@ -816,7 +826,7 @@ Item {
                         anchors.left: parent.left
                         anchors.right: parent.right
                         height: 1
-                        color: Theme.divider
+                        color: Theme.separator
                     }
 
                     Text {
@@ -856,8 +866,8 @@ Item {
                     clip: true
                     boundsBehavior: Flickable.StopAtBounds
 
-                    ScrollBar.vertical: ScrollBar {
-                        policy: ScrollBar.AlwaysOff
+                    ScrollBar.vertical: AppScrollBar {
+                        policy: ScrollBar.AsNeeded
                     }
 
                     Column {
@@ -1015,16 +1025,8 @@ Item {
         background: Rectangle {
             radius: Theme.radiusCard
             color: Theme.surface
-
-            layer.enabled: true
-            layer.effect: MultiEffect {
-                shadowEnabled: true
-                shadowColor: Theme.withAlpha(Theme.maskBase, 0.18)
-                shadowBlur: 0.65
-                shadowVerticalOffset: 12
-                shadowHorizontalOffset: 0
-                autoPaddingEnabled: true
-            }
+            border.width: 1
+            border.color: Theme.separator
         }
 
         contentItem: Column {
@@ -1135,9 +1137,11 @@ Item {
         onOpened: addToRoster = true
 
         onAccepted: {
-            if (addToRoster)
-                backendBridge.appendEntriesToRoster(page.importedEntries)
+            // 先摘出再入库：连点「确定」不会把同一批名字重复追加
+            var entries = page.importedEntries
             page.importedEntries = []
+            if (addToRoster && entries.length > 0)
+                backendBridge.appendEntriesToRoster(entries)
         }
 
         onRejected: page.importedEntries = []
@@ -1153,57 +1157,59 @@ Item {
         ListElement { text: "" }
     }
 
+    // 抖动：点击「保存并生成」校验失败时启动，只动 nameField.x 一个属性。
+    // 改成 XAnimator 后在渲染线程执行；from 明确写出，避免 Animator 不写回中间值导致分段起点取错。
     SequentialAnimation {
         id: nameShake
 
-        NumberAnimation {
+        XAnimator {
             target: nameField
-            property: "x"
+            from: 0
             to: -6
             duration: 50
             easing.type: Easing.OutCubic
         }
 
-        NumberAnimation {
+        XAnimator {
             target: nameField
-            property: "x"
+            from: -6
             to: 6
             duration: 70
             easing.type: Easing.OutCubic
         }
 
-        NumberAnimation {
+        XAnimator {
             target: nameField
-            property: "x"
+            from: 6
             to: -4
             duration: 60
             easing.type: Easing.OutCubic
         }
 
-        NumberAnimation {
+        XAnimator {
             target: nameField
-            property: "x"
+            from: -4
             to: 0
             duration: 60
             easing.type: Easing.OutCubic
         }
     }
 
+    // 成功态揭示：点击保存成功后启动，分别只动 successLayer.opacity 与 successColumn.y，
+    // 两个子动画都是 Animator，ParallelAnimation 整体走渲染线程；没有绑定读这两个属性的中间值。
     ParallelAnimation {
         id: successReveal
 
-        NumberAnimation {
+        OpacityAnimator {
             target: successLayer
-            property: "opacity"
             from: 0.0
             to: 1.0
             duration: 260
             easing.type: Easing.OutCubic
         }
 
-        NumberAnimation {
+        YAnimator {
             target: successColumn
-            property: "y"
             from: 42
             to: 32
             duration: 300
@@ -1226,7 +1232,7 @@ Item {
         enabled: true
         opacity: enabled ? 1.0 : 0.45
         scale: mouse.pressed && enabled
-               ? 0.95
+               ? 0.96
                : (mouse.containsMouse && enabled ? 1.02 : 1.0)
 
         Behavior on opacity {
@@ -1306,7 +1312,7 @@ Item {
 
         width: 118
         height: 48
-        scale: mouse.pressed ? 0.95 : (mouse.containsMouse ? 1.02 : 1.0)
+        scale: mouse.pressed ? 0.96 : (mouse.containsMouse ? 1.02 : 1.0)
 
         Behavior on scale {
             NumberAnimation {
@@ -1354,6 +1360,32 @@ Item {
             hoverEnabled: true
             cursorShape: Qt.PointingHandCursor
             onClicked: button.clicked()
+        }
+    }
+
+    // ─────────────────────────────────────────────────────────────
+    // 文本输入框统一样式：聚焦时白底 + 主色边框，失焦灰底 + 细边框
+    // ─────────────────────────────────────────────────────────────
+    component FieldBackground: Rectangle {
+        property bool active: false
+
+        radius: Theme.radiusControl
+        color: active ? Theme.surface : Theme.surfaceAlt
+        border.width: active ? 1.5 : 1
+        border.color: active ? Theme.primary : Theme.border
+
+        Behavior on color {
+            ColorAnimation {
+                duration: Theme.durationFast
+                easing.type: Easing.OutCubic
+            }
+        }
+
+        Behavior on border.color {
+            ColorAnimation {
+                duration: Theme.durationFast
+                easing.type: Easing.OutCubic
+            }
         }
     }
 
@@ -1460,17 +1492,7 @@ Item {
             anchors.centerIn: parent
             color: Theme.surface
             border.width: 1
-            border.color: Theme.withAlpha(Theme.maskBase, 0.06)
-
-            layer.enabled: true
-            layer.effect: MultiEffect {
-                shadowEnabled: true
-                shadowColor: Theme.shadowColorStrong
-                shadowBlur: 0.55
-                shadowVerticalOffset: 4
-                shadowHorizontalOffset: 0
-                autoPaddingEnabled: true
-            }
+            border.color: Theme.withAlpha(Theme.maskBase, 0.10)
 
             Rectangle {
                 anchors.fill: parent

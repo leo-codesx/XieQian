@@ -17,7 +17,7 @@ Item {
     implicitWidth: 420
     implicitHeight: 420
 
-    // 转盘选项；为空时使用内置的“签运”文案，保证独立预览也有内容
+    // 转盘选项；空数组时 onPaint 直接 return 不画（空状态占位文案由调用方 HomePage 传入）
     property var options: []
     // 与 options 一一对应的权重；缺省或非法值按 1 处理，0 表示该扇区概率为 0
     property var weights: []
@@ -25,9 +25,18 @@ Item {
     property var itemIds: []
     // 绘制与落点共用同一份权重快照；刷新时才重新向后端查询
     property var resolvedWeights: []
-    // 归一化后的绘制快照：onPaint 只读这两项，不做后端查询也不改属性
+    // 归一化后的绘制快照：onPaint 只读这几项，不做后端查询也不改属性
     property var sectorWeights: []
     property real sectorWeightTotal: 0
+    // 静止状态的扇区几何（起始角、角宽，单位弧度）：refreshWeights() 里一次算好，onPaint 只读缓存；
+    // 只有 300ms 权重过渡的十几帧才在 onPaint 内按旧/新快照现场插值。
+    property var sectorStarts: []
+    property var sectorAngles: []
+    // 扇区宽度过渡：权重刷新时先冻结旧快照，再用 300ms 插值到新快照，
+    // 让“抽奖结束后中奖者扇区变窄”是平滑过渡而不是瞬间跳变。
+    property var previousSectorWeights: []
+    property real previousSectorWeightTotal: 0
+    property real sectorMorph: 1.0
     // 与 options 一一对应的“已中签”标记：防连抽模式下置灰显示
     property var dimmed: []
     property real angle: 0
@@ -36,7 +45,20 @@ Item {
     // 关闭动效时不播放旋转动画，盘面直接落到目标角度
     property bool motionEnabled: true
 
-    readonly property bool spinning: spinAnimation.running
+    // ── onPaint 只读缓存（把每帧重复的 JS 计算挪出绘制回调）──
+    // 撞色盘、标签字符串、字体串与截断结果都只算一次；调色板提到属性上，避免每次重绘新建数组。
+    readonly property var sectorPalette: [
+        "#1E6BFF", "#FF2D95", "#FFD400", "#00C2FF", "#FF5A1F",
+        "#9B4DFF", "#00E58A", "#FF3B30", "#FF8A00", "#3D5AFE"
+    ]
+    property var labelTexts: []
+    property var fontCache: ({})
+    property var textFitCache: ({})
+    property real textFitWidth: -1
+    // 多个来源属性在同一次名单刷新里连续变化：用一次 callLater 合并成一次权重解析
+    property bool refreshQueued: false
+    // 组件完成初始化前不排队刷新，由 Component.onCompleted 统一解析一次
+    property bool ready: false
 
     // 几何尺寸全部按实际宽高推导，缩放时保持比例
     readonly property real diameter: Math.min(width, height)
@@ -50,7 +72,11 @@ Item {
 
     signal finished()
 
-    Component.onCompleted: refreshWeights()
+    Component.onCompleted: {
+        ready = true
+        rebuildLabelTexts()
+        refreshWeights()
+    }
 
     function effectiveCount() {
         if (!options || options.length === 0)
@@ -85,6 +111,78 @@ Item {
         return list
     }
 
+    // 两个权重快照是否完全一致（用于避免同一次抽奖后多处刷新互相打断动画）
+    function weightsEqual(left, right) {
+        if (!left || !right || left.length !== right.length)
+            return false
+        for (var i = 0; i < left.length; ++i) {
+            if (Number(left[i]) !== Number(right[i]))
+                return false
+        }
+        return true
+    }
+
+    // options 只在名单/转盘切换时变一次：提前转成字符串数组，onPaint 不再做类型转换。
+    // 标签变了，按“文字内容”缓存的截断结果整份作废。
+    function rebuildLabelTexts() {
+        var source = options
+        var list = []
+        if (source) {
+            for (var i = 0; i < source.length; ++i)
+                list.push(String(source[i]))
+        }
+        labelTexts = list
+        textFitCache = ({})
+    }
+
+    // 字体串缓存：Canvas 只认 "bold 12px sans-serif" 这种拼接结果，避免每个扇区每帧都拼一次
+    function fontForSize(size) {
+        var key = String(size)
+        if (fontCache[key] === undefined)
+            fontCache[key] = "bold " + size + "px sans-serif"
+        return fontCache[key]
+    }
+
+    // 文字截断缓存：标签 + 字号 + 可用宽度相同就复用上一次的 measureText 结果
+    function fitLabelText(ctx, text, drawSize, textWidth) {
+        var key = (drawSize | 0) + "|" + Math.round(textWidth) + "|" + text
+        var cached = textFitCache[key]
+        if (cached !== undefined)
+            return cached
+
+        var fitted = text
+        if (ctx.measureText(fitted).width > textWidth) {
+            while (fitted.length > 1
+                   && ctx.measureText(fitted + "…").width > textWidth)
+                fitted = fitted.substring(0, fitted.length - 1)
+            fitted += "…"
+        }
+        textFitCache[key] = fitted
+        return fitted
+    }
+
+    // 静止扇区几何：refreshWeights() 末尾调用一次（O(n)），onPaint 只读
+    function rebuildSectorGeometry() {
+        var count = effectiveCount()
+        var weights = sectorWeights
+        var total = sectorWeightTotal
+        var starts = []
+        var angles = []
+        if (weights && weights.length === count && total > 0) {
+            var pi2 = Math.PI * 2
+            // 扇区 0 从 -90°（指针所在的 12 点方向）开始顺时针累加
+            var cursor = -Math.PI / 2
+            for (var i = 0; i < count; ++i) {
+                var sweep = Number(weights[i]) / total * pi2
+                starts.push(cursor)
+                angles.push(sweep)
+                cursor += sweep
+            }
+        }
+        sectorStarts = starts
+        sectorAngles = angles
+    }
+
     function refreshWeights() {
         resolvedWeights = resolveWeights()
 
@@ -105,23 +203,65 @@ Item {
             total = weights.length
         }
 
+        // 目标权重没变（例如 finishDraw 里连续触发两次刷新）：保持正在进行的过渡，
+        // 不要重置插值起点，否则扇区会先跳变再重画。
+        if (sectorWeights.length === count && sectorWeightTotal > 0
+                && weightsEqual(weights, sectorWeights))
+            return
+
+        // 只有“同一组选项、已有旧快照、且开启动效”时才做宽度过渡；
+        // 首帧或选项数量变化时直接落位，避免插值出错误几何。
+        var canAnimate = motionEnabled && wheelRoot.visible
+                         && sectorWeights.length === count
+                         && sectorWeightTotal > 0
+        if (canAnimate) {
+            previousSectorWeights = sectorWeights
+            previousSectorWeightTotal = sectorWeightTotal
+        } else {
+            previousSectorWeights = []
+            previousSectorWeightTotal = 0
+        }
+
         sectorWeights = weights
         sectorWeightTotal = total
+        // 一次 O(n) 预计算静止几何，onPaint 不再每帧累加角度
+        rebuildSectorGeometry()
+
+        if (canAnimate) {
+            sectorMorphAnimation.stop()
+            sectorMorphAnimation.start()
+        } else {
+            sectorMorphAnimation.stop()
+            sectorMorph = 1.0
+        }
 
         if (sectorCanvas)
             sectorCanvas.requestPaint()
     }
 
     // 旋转中不改盘面：落点与已绘制扇区必须来自同一份快照，否则指针会停错人；
-    // 旋转结束后会统一刷新一次，期间的变更不会丢
+    // 旋转结束后会统一刷新一次，期间的变更不会丢。
+    // options/weights/itemIds 在一次名单刷新里会连续赋值：用 callLater 合并成一次解析，
+    // 避免同帧对被抽人重复调用 backendBridge.getEffectiveWeight()。
     function requestWeightsRefresh() {
         if (spinActive || spinAnimation.running)
             return
-        refreshWeights()
+        // 首帧还没完成初始化时交给 Component.onCompleted 统一解析
+        if (!ready || refreshQueued)
+            return
+
+        refreshQueued = true
+        Qt.callLater(function() {
+            wheelRoot.refreshQueued = false
+            if (wheelRoot.spinActive || spinAnimation.running)
+                return
+            wheelRoot.refreshWeights()
+        })
     }
 
-    // 归一化权重：直接返回 refreshWeights() 建好的快照。
-    // 快照缺失（组件首帧）时用等分，不在这里调用后端，避免 onPaint 变成热路径。
+    // 归一化权重快照（仅供 startSpin/sectorCenterDegrees 等非绘制路径使用）。
+    // 快照缺失（组件首帧）时用等分，不在这里调用后端；onPaint 已改为直接读 sectorWeights 属性，
+    // 不再经过本函数，避免每帧分配对象。
     function weightList() {
         var count = effectiveCount()
         if (sectorWeights.length === count && sectorWeightTotal > 0)
@@ -186,7 +326,10 @@ Item {
         spinAnimation.start()
     }
 
-    onOptionsChanged: requestWeightsRefresh()
+    onOptionsChanged: {
+        rebuildLabelTexts()
+        requestWeightsRefresh()
+    }
 
     onWeightsChanged: requestWeightsRefresh()
 
@@ -216,6 +359,24 @@ Item {
         }
     }
 
+    // 扇区宽度过渡动画（与 Behavior on width 等价的 Canvas 实现）：
+    // 300ms 内把 sectorMorph 从 0 推到 1，onPaint 在旧/新权重快照之间插值。
+    NumberAnimation {
+        id: sectorMorphAnimation
+
+        target: wheelRoot
+        property: "sectorMorph"
+        from: 0.0
+        to: 1.0
+        duration: 300
+        easing.type: Easing.OutCubic
+    }
+
+    onSectorMorphChanged: {
+        if (sectorCanvas)
+            sectorCanvas.requestPaint()
+    }
+
     // ═════════════════════════════════════════════════════════════
     // 旋转盘面：实心扇形 + 放射文字
     // ═════════════════════════════════════════════════════════════
@@ -239,49 +400,87 @@ Item {
                 if (width <= 0 || height <= 0)
                     return
 
+                // 先清屏：下面任何一条防御性 return 都不会留下上一帧的残影
                 var ctx = getContext("2d")
                 ctx.clearRect(0, 0, width, height)
 
-                var cx = width / 2
-                var cy = height / 2
+                // 名单为空：没有可画的标签，直接放弃这一帧（不进入任何除法）
+                var labels = wheelRoot.labelTexts
+                var count = labels ? labels.length : 0
+                if (count <= 0)
+                    return
+
                 var radius = wheelRoot.discRadius
                 if (radius <= 0)
                     return
 
-                var labels = wheelRoot.options
-                if (!labels || labels.length === 0)
-                    labels = ["上上签", "好运", "如愿", "惊喜", "欢喜", "顺遂", "圆满", "相逢"]
+                // 权重快照长度必须与人数一致；不一致说明快照还没跟上名单，
+                // 这一帧不画，避免 weights[i] 越界成 undefined 后角度变 NaN。
+                var baseWeights = wheelRoot.sectorWeights
+                if (!baseWeights || baseWeights.length !== count)
+                    return
 
-                var count = labels.length
+                var cx = width / 2
+                var cy = height / 2
                 var pi2 = Math.PI * 2
                 // 扇区 0 的前缘正好在 12 点（-90°），与顶部指针同一坐标系
                 var start = -Math.PI / 2
 
-                // 按权重分配扇区宽度：权重越大扇形越宽
-                var weightData = wheelRoot.weightList()
-                var sectorAngles = []
-                var sectorStarts = []
-                var cursor = 0
-                for (var s = 0; s < count; ++s) {
-                    var sweep = weightData.weights[s] / weightData.total * pi2
-                    sectorStarts.push(start + cursor)
-                    sectorAngles.push(sweep)
-                    cursor += sweep
+                // 按权重分配扇区宽度：权重越大扇形越宽。
+                // sectorMorph < 1 时在“旧快照”和“新快照”之间插值，实现 300ms 平滑变宽/变窄；
+                // 单次 Canvas 重绘，不引入任何合成层，不会掉帧。
+                var morphWeights = wheelRoot.previousSectorWeights
+                var morphTotal = wheelRoot.previousSectorWeightTotal
+                var morphProgress = Math.max(0, Math.min(1, wheelRoot.sectorMorph))
+                var morphing = morphProgress < 1
+                               && morphWeights
+                               && morphWeights.length === count
+                               && morphTotal > 0
+
+                var sectorStarts
+                var sectorAngles
+                if (morphing) {
+                    // 只有过渡的十几帧才现场算：旧/新快照逐扇区线性插值
+                    var drawWeights = []
+                    var drawTotal = 0
+                    for (var w = 0; w < count; ++w) {
+                        var oldValue = Number(morphWeights[w])
+                        if (!isFinite(oldValue) || oldValue < 0)
+                            oldValue = 0
+                        var newValue = Number(baseWeights[w])
+                        if (!isFinite(newValue) || newValue < 0)
+                            newValue = 0
+                        var blended = oldValue * (1 - morphProgress) + newValue * morphProgress
+                        drawWeights.push(blended)
+                        drawTotal += blended
+                    }
+                    // 过渡中间可能短暂全 0：退回等分，避免除零画不出扇区
+                    if (!isFinite(drawTotal) || drawTotal <= 0) {
+                        for (var z = 0; z < count; ++z)
+                            drawWeights[z] = 1
+                        drawTotal = count
+                    }
+
+                    sectorStarts = []
+                    sectorAngles = []
+                    var cursor = 0
+                    for (var s = 0; s < count; ++s) {
+                        var sweep = drawWeights[s] / drawTotal * pi2
+                        sectorStarts.push(start + cursor)
+                        sectorAngles.push(sweep)
+                        cursor += sweep
+                    }
+                } else {
+                    // 静止帧：直接复用 refreshWeights() 预先算好的几何，不再每帧累加角度
+                    sectorStarts = wheelRoot.sectorStarts
+                    sectorAngles = wheelRoot.sectorAngles
+                    if (!sectorStarts || sectorStarts.length !== count
+                            || !sectorAngles || sectorAngles.length !== count)
+                        return
                 }
 
-                // 高饱和撞色盘：相邻扇区保证明度/色相差异，暗色背景下也能分辨
-                var palette = [
-                    "#1E6BFF", // 亮蓝
-                    "#FF2D95", // 品红
-                    "#FFD400", // 明黄
-                    "#00C2FF", // 青
-                    "#FF5A1F", // 橙
-                    "#9B4DFF", // 紫
-                    "#00E58A", // 荧光绿
-                    "#FF3B30", // 红
-                    "#FF8A00", // 琥珀
-                    "#3D5AFE"  // 靛蓝
-                ]
+                // 高饱和撞色盘（常量提到属性上，不再每次重绘新建数组）
+                var palette = wheelRoot.sectorPalette
 
                 // 1. 实心扇形 + 已中签置灰 + 加粗白色分割线
                 var separator = Math.max(3, radius * 0.012)
@@ -359,6 +558,13 @@ Item {
 
                 var innerTextRadius = textRadius - textWidth / 2
 
+                // 可用宽度变化（窗口缩放）时整份作废文字截断缓存
+                var fitWidthKey = Math.round(textWidth)
+                if (wheelRoot.textFitWidth !== fitWidthKey) {
+                    wheelRoot.textFitWidth = fitWidthKey
+                    wheelRoot.textFitCache = ({})
+                }
+
                 for (var j = 0; j < count; ++j) {
                     // 扇区宽度不足时直接隐藏文字，避免相邻扇区的字叠在一起
                     var arcAtInner = innerTextRadius * sectorAngles[j]
@@ -367,7 +573,8 @@ Item {
                         continue
 
                     var drawSize = Math.min(fontSize, Math.max(7, Math.round(arcAtInner * 0.72)))
-                    ctx.font = "bold " + drawSize + "px sans-serif"
+                    // 字体串与截断结果都走缓存，onPaint 内不再拼接字符串 / 跑 measureText 循环
+                    ctx.font = wheelRoot.fontForSize(drawSize)
 
                     var mid = sectorStarts[j] + sectorAngles[j] / 2
                     var flipped = mid > Math.PI / 2 && mid < Math.PI * 1.5
@@ -384,14 +591,7 @@ Item {
                     ctx.textAlign = "center"
                     ctx.textBaseline = "middle"
 
-                    var text = String(labels[j])
-                    if (ctx.measureText(text).width > textWidth) {
-                        var clipped = text
-                        while (clipped.length > 1
-                               && ctx.measureText(clipped + "…").width > textWidth)
-                            clipped = clipped.substring(0, clipped.length - 1)
-                        text = clipped + "…"
-                    }
+                    var text = wheelRoot.fitLabelText(ctx, labels[j], drawSize, textWidth)
 
                     // 深色阴影向右下偏移一层，再叠纯白主体：
                     // 比依赖 shadowBlur 更稳定，浅色/高饱和扇区上都能看清

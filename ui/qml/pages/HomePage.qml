@@ -2,7 +2,6 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
 import QtQuick.Window
-import QtQuick.Effects
 
 import ".."
 import "../components"
@@ -65,6 +64,11 @@ Item {
     // 只有“防连抽”策略才把已中签者置灰，其它策略下不显示这一状态
     readonly property var wheelDimmed: (customWheel || backendBridge.drawStrategy !== 1)
                                        ? [] : rosterDrawn
+    // 名单/选项为空时喂给转盘一组占位扇区，保持“签运”预览观感。
+    // 这只是数据，不是绘制兜底：WheelItem.onPaint 对“真的没有标签”仍会提前 return。
+    readonly property var wheelPlaceholderOptions: [
+        "上上签", "好运", "如愿", "惊喜", "欢喜", "顺遂", "圆满", "相逢"
+    ]
 
     readonly property string strategyName: {
         var names = ["等概率", "防连抽", "加权"]
@@ -349,12 +353,28 @@ Item {
                                ? Theme.primary
                                : (page.isEmpty ? Theme.textTertiary : Theme.success)
 
-                        SequentialAnimation on opacity {
+                        // 两个子动画都是 Animator：按 Qt 文档整组会走渲染线程。
+                        // 显式写 from/to，避免“运行中不更新属性值”造成下一段起点歧义。
+                        SequentialAnimation {
                             running: page.busy
                             loops: Animation.Infinite
-                            NumberAnimation { to: 0.25; duration: 480; easing.type: Easing.InOutSine }
-                            NumberAnimation { to: 1.0; duration: 480; easing.type: Easing.InOutSine }
                             onStopped: statusDot.opacity = 1.0
+
+                            OpacityAnimator {
+                                target: statusDot
+                                from: 1.0
+                                to: 0.25
+                                duration: 480
+                                easing.type: Easing.InOutSine
+                            }
+
+                            OpacityAnimator {
+                                target: statusDot
+                                from: 0.25
+                                to: 1.0
+                                duration: 480
+                                easing.type: Easing.InOutSine
+                            }
                         }
                     }
 
@@ -410,8 +430,9 @@ Item {
                                ? 0.95
                                : (importLinkMouse.containsMouse ? 1.02 : 1.0)
 
+                        // 缩放只影响观感，没有其它绑定读中间值 → 改用渲染线程 Animator
                         Behavior on scale {
-                            NumberAnimation {
+                            ScaleAnimator {
                                 duration: Theme.durationFast
                                 easing.type: Easing.OutCubic
                             }
@@ -444,8 +465,8 @@ Item {
             }
         }
 
-        // 舞台不再叠 MultiEffect 投影：转盘旋转时阴影层会跟着重合成，
-        // 改用 1px 描边 + 纯色底保持层次，GPU 只画一层
+        // 舞台只保留 1px 描边 + 纯色底保持层次，GPU 只画一层，
+        // 转盘旋转时不再有阴影层跟着重合成
         Rectangle {
             id: stageCard
             anchors.top: parent.top
@@ -612,12 +633,18 @@ Item {
                     Layout.fillWidth: true
                     Layout.fillHeight: true
 
+                    // 单一来源：盘面边长只由舞台尺寸决定，width/height 平级派生。
+                    // 原写法 `height: width` 自身不成环（width 只依赖 parent），但宽高来源不唯一：
+                    // 一旦 width 改成依赖 height 就会立刻成环。现在 WheelItem 不参与 stageBody
+                    // 的布局计算（只居中锚定），这条求值链保持严格单向。
+                    readonly property real wheelSide: Math.max(0, Math.min(width, height) * 0.96)
+
                     WheelItem {
                         id: wheelItem
                         anchors.centerIn: parent
-                        width: Math.max(0, Math.min(parent.width, parent.height) * 0.96)
-                        height: width
-                        options: page.wheelOptions
+                        width: stageBody.wheelSide
+                        height: stageBody.wheelSide
+                        options: page.isEmpty ? page.wheelPlaceholderOptions : page.wheelOptions
                         weights: page.wheelWeights
                         itemIds: page.wheelIds
                         dimmed: page.wheelDimmed
@@ -688,16 +715,8 @@ Item {
         background: Rectangle {
             radius: Theme.radiusCard
             color: Theme.surface
-
-            layer.enabled: true
-            layer.effect: MultiEffect {
-                shadowEnabled: true
-                shadowColor: Theme.withAlpha(Theme.maskBase, 0.18)
-                shadowBlur: 0.65
-                shadowVerticalOffset: 12
-                shadowHorizontalOffset: 0
-                autoPaddingEnabled: true
-            }
+            border.width: 1
+            border.color: Theme.withAlpha(Theme.maskBase, 0.10)
         }
 
         contentItem: Column {
@@ -838,10 +857,10 @@ Item {
 
         width: 92
         height: 40
-        scale: mouse.pressed ? 0.94 : 1.0
+        scale: mouse.pressed ? 0.96 : 1.0
 
         Behavior on scale {
-            NumberAnimation {
+            ScaleAnimator {
                 duration: Theme.durationFast
                 easing.type: Easing.OutCubic
             }
@@ -903,33 +922,18 @@ Item {
         opacity: active ? 1.0 : 0.45
         scale: mouse.pressed && active ? 0.96 : 1.0
 
+        // 可用性/按压反馈只改观感，中间值没有别的绑定读取 → 渲染线程 Animator
         Behavior on opacity {
-            NumberAnimation {
+            OpacityAnimator {
                 duration: Theme.durationNormal
                 easing.type: Easing.OutCubic
             }
         }
 
         Behavior on scale {
-            NumberAnimation {
+            ScaleAnimator {
                 duration: Theme.durationFast
                 easing.type: Easing.OutCubic
-            }
-        }
-
-        Rectangle {
-            id: buttonShadow
-            anchors.fill: parent
-            radius: Theme.radiusButton
-            gradient: Theme.primaryGradient
-            layer.enabled: true
-            layer.effect: MultiEffect {
-                shadowEnabled: true
-                shadowColor: Theme.withAlpha(Theme.primary, 0.32)
-                shadowBlur: 0.65
-                shadowVerticalOffset: 8
-                shadowHorizontalOffset: 0
-                autoPaddingEnabled: true
             }
         }
 
@@ -949,7 +953,7 @@ Item {
             opacity: mouse.containsMouse && active ? 0.12 : 0.0
 
             Behavior on opacity {
-                NumberAnimation {
+                OpacityAnimator {
                     duration: Theme.durationFast
                     easing.type: Easing.OutCubic
                 }
@@ -963,7 +967,7 @@ Item {
             opacity: mouse.pressed && active ? 0.06 : 0.0
 
             Behavior on opacity {
-                NumberAnimation {
+                OpacityAnimator {
                     duration: Theme.durationFast
                     easing.type: Easing.OutCubic
                 }
