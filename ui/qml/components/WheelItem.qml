@@ -3,13 +3,13 @@ import QtQuick
 import ".."
 
 /*!
-    墨玉金签大转盘。
-    - 青玉 / 朱砂 / 鎏金 / 黛蓝 / 紫檀色盘，Canvas 单次绘制实心扇形 + 细金分割线
-    - 盘面叠加柔和高光、中心暖光与边缘暗角，外圈为鎏金立体环 + 24 颗金钉
-    - 选项文字沿半径向外放射：深色扇区用象牙白、金/琥珀扇区用墨色，均带柔和投影
-    - 中心轴为暖白宣纸/玉盘质感 + 鎏金外圈 + 墨绿「签」字
+    签运转盘 · V1.3.0（青玉 / 鎏金 / 朱砂 / 黛蓝 的 iOS 精致版）。
+    - 色盘仍是 Canvas 单次绘制实心扇形 + 细金分割线，叠加柔和高光、玉面过渡与边缘暗角
+    - 外圈为鎏金立体环 + 24 颗金钉；中心轴为暖白玉盘 + 鎏金外圈 + 青玉内环 + 「签」字
     - 顶部指针为金边玉滴（鎏金外壳 + 青玉内芯 + 金铆钉）
-    - startSpin()：3 秒 OutQuart 旋转，结束后发出 finished()；权重/旋转几何逻辑保持不变
+    - startSpin()：3 秒 OutQuart 旋转，结束后发出 finished()；权重/落点几何逻辑保持不变
+    - V1.3.0：不再向后端查询权重，只读调用方传入的 weights（与 HomePage 的 effectiveWeight 快照一致）；
+      落定后由 SpringValue 驱动指针回弹与落点扇区高亮，不改变落点计算与 finished 契约
 */
 Item {
     id: wheelRoot
@@ -21,9 +21,9 @@ Item {
     property var options: []
     // 与 options 一一对应的权重；缺省或非法值按 1 处理，0 表示该扇区概率为 0
     property var weights: []
-    // 与 options 一一对应的参与者 ID；提供时直接向后端查询实时有效权重
+    // 与 options 一一对应的参与者 ID；V1.3.0 起保留兼容但不再查询后端（权重只读 weights）
     property var itemIds: []
-    // 绘制与落点共用同一份权重快照；刷新时才重新向后端查询
+    // 绘制与落点共用同一份权重快照；刷新时只读 weights
     property var resolvedWeights: []
     // 归一化后的绘制快照：onPaint 只读这几项，不做后端查询也不改属性
     property var sectorWeights: []
@@ -44,13 +44,21 @@ Item {
     property bool showPointer: true
     // 关闭动效时不播放旋转动画，盘面直接落到目标角度
     property bool motionEnabled: true
+    // 落定扇区（-1 表示未落定）：用于落定后的结果高亮
+    property int landedSector: -1
+    // 弹簧驱动的落点高亮强度：0 未落定，1 落定（带一次克制的回弹）
+    readonly property real resultPulse: landedSector >= 0
+                                        ? Math.max(0, resultSpring.value)
+                                        : 0
+    property int pendingSector: -1
 
     // ── onPaint 只读缓存（把每帧重复的 JS 计算挪出绘制回调）──
-    // 墨玉金签色盘：青玉、朱砂、鎏金、黛蓝、紫檀、松绿、琥珀、石板蓝、深青、酒红。
+    // V1.3.0 色盘：青玉、朱砂、鎏金、黛蓝、紫檀、松绿、琥珀、石板蓝、深青、酒红（iOS 精致版）。
     // 深浅交替，避免相邻扇区糊成一片；第 2、6 位为亮金/琥珀，文字改用墨色。
+    // 对比度：白字扇区亮度均压到 L≤0.18（白字对比 ≥4.5:1），亮金扇区用墨字（≥6.5:1）。
     readonly property var sectorPalette: [
-        "#1F6F65", "#B94734", "#D2A24A", "#2B6E8F", "#6B3F5E",
-        "#2E7D5B", "#C48A45", "#3D5A80", "#245E5A", "#7A3F45"
+        "#2A7F72", "#B8503D", "#D8A84B", "#357295", "#7A4A66",
+        "#2B7C5C", "#CDA05A", "#4A6A94", "#26706B", "#9A4E4A"
     ]
     // 与 sectorPalette 一一对应：true 表示该扇区用墨色文字（亮金/琥珀）
     readonly property var sectorInkText: [
@@ -78,8 +86,20 @@ Item {
 
     signal finished()
 
+    onLandedSectorChanged: {
+        if (sectorCanvas)
+            sectorCanvas.requestPaint()
+    }
+
+    onResultPulseChanged: {
+        if (sectorCanvas)
+            sectorCanvas.requestPaint()
+    }
+
     Component.onCompleted: {
         ready = true
+        // 指针初始即为落定态（value=target=1）：避免首帧指针尚未被弹簧驱动时缩成 0
+        pointerSpring.snap()
         rebuildLabelTexts()
         refreshWeights()
     }
@@ -90,17 +110,9 @@ Item {
         return Math.max(1, options.length)
     }
 
-    // 取单人扇区权重：提供 ID 时向后端查询实时有效权重，否则用传入的权重
+    // 取单人扇区权重：V1.3.0 起只读 HomePage 传入的 effectiveWeight 快照，
+    // 不再逐人调用 backendBridge.getEffectiveWeight（去掉绑定链上的跨 C++ 查询）
     function weightAt(index) {
-        if (wheelRoot.itemIds && index < wheelRoot.itemIds.length) {
-            var id = String(wheelRoot.itemIds[index])
-            if (id.length > 0 && typeof backendBridge !== "undefined" && backendBridge) {
-                var live = Number(backendBridge.getEffectiveWeight(id))
-                if (isFinite(live) && live >= 0)
-                    return live
-            }
-        }
-
         if (wheelRoot.weights && index < wheelRoot.weights.length) {
             var value = Number(wheelRoot.weights[index])
             if (isFinite(value) && value >= 0)
@@ -247,8 +259,7 @@ Item {
 
     // 旋转中不改盘面：落点与已绘制扇区必须来自同一份快照，否则指针会停错人；
     // 旋转结束后会统一刷新一次，期间的变更不会丢。
-    // options/weights/itemIds 在一次名单刷新里会连续赋值：用 callLater 合并成一次解析，
-    // 避免同帧对被抽人重复调用 backendBridge.getEffectiveWeight()。
+    // options/weights/itemIds 在一次名单刷新里会连续赋值：用 callLater 合并成一次解析。
     function requestWeightsRefresh() {
         if (spinActive || spinAnimation.running)
             return
@@ -320,11 +331,23 @@ Item {
         var delta = ((targetRotation - currentRotation) % 360 + 360) % 360
         var targetAngle = angle + 5 * 360 + delta + 0.001
 
+        // 新一轮旋转先收起上一轮的结果高亮
+        wheelRoot.landedSector = -1
+        resultSpring.target = 0.0
+        resultSpring.snap()
+        pointerBounceTimer.stop()
+        pointerSpring.target = 1.0
+
         if (!motionEnabled) {
             angle = targetAngle
+            // 关闭动效时直接显示落定高亮，不播放弹簧
+            wheelRoot.landedSector = sector
+            resultSpring.target = 1.0
+            resultSpring.snap()
             return
         }
 
+        wheelRoot.pendingSector = sector
         spinActive = true
         spinAnimation.from = angle
         // 5 整圈 + 精确落点；0.001° 抵消浮点误差，确保停在扇区正中而非分割线
@@ -360,9 +383,45 @@ Item {
                 return
 
             wheelRoot.spinActive = false
+            // 落定：先记录落点扇区并触发高亮/指针回弹，再发布 finished() 契约
+            wheelRoot.landedSector = wheelRoot.pendingSector
+            resultSpring.target = 1.0
+            if (wheelRoot.motionEnabled) {
+                // 指针先弹到 1.16，再在 170ms 后收回 1.0（定时收回，避免读写 settled 造成绑定环）
+                pointerSpring.target = 1.16
+                pointerBounceTimer.restart()
+            }
             wheelRoot.refreshWeights()
             wheelRoot.finished()
         }
+    }
+
+    // 指针落定回弹：先弹到 1.16，稍后由定时器收回 1.0；可中断、保留动量
+    SpringValue {
+        id: pointerSpring
+
+        target: 1.0
+        response: Theme.springResponseCelebrate
+        dampingFraction: Theme.springDampingCelebrate
+        reduceMotion: !wheelRoot.motionEnabled
+    }
+
+    Timer {
+        id: pointerBounceTimer
+
+        interval: 170
+        repeat: false
+        onTriggered: pointerSpring.target = 1.0
+    }
+
+    // 落点扇区高亮：0 → 1（带一次轻微回弹），下一次 startSpin 时归零
+    SpringValue {
+        id: resultSpring
+
+        target: 0.0
+        response: Theme.springResponseCelebrate
+        dampingFraction: Theme.springDampingCelebrate
+        reduceMotion: !wheelRoot.motionEnabled
     }
 
     // 扇区宽度过渡动画（与 Behavior on width 等价的 Canvas 实现）：
@@ -567,6 +626,42 @@ Item {
 
                 ctx.restore()
 
+                // 2.5 落定扇区高亮：弹簧驱动，亮起后柔和回落（只重绘这一层 Canvas，不加合成层）
+                var landed = wheelRoot.landedSector
+                var pulse = wheelRoot.resultPulse
+                if (landed >= 0 && landed < count && pulse > 0.01) {
+                    var h0 = sectorStarts[landed]
+                    var h1 = h0 + sectorAngles[landed]
+                    var glowA = Math.min(1.0, pulse)
+
+                    ctx.save()
+                    ctx.beginPath()
+                    ctx.moveTo(cx, cy)
+                    ctx.arc(cx, cy, radius, h0, h1)
+                    ctx.closePath()
+                    var highlight = ctx.createRadialGradient(cx, cy, radius * 0.22,
+                                                              cx, cy, radius)
+                    highlight.addColorStop(0.0, "rgba(255,248,230,0.06)")
+                    highlight.addColorStop(0.55, "rgba(255,244,214," + (0.10 + 0.10 * glowA).toFixed(3) + ")")
+                    highlight.addColorStop(1.0, "rgba(255,236,190," + (0.26 + 0.22 * glowA).toFixed(3) + ")")
+                    ctx.fillStyle = highlight
+                    ctx.fill()
+
+                    ctx.strokeStyle = "rgba(255,242,208," + (0.45 + 0.40 * glowA).toFixed(3) + ")"
+                    ctx.lineWidth = Math.max(2.4, radius * 0.012)
+                    ctx.lineJoin = "round"
+                    ctx.stroke()
+
+                    // 外缘一圈更亮的光弧，落定时像被灯光扫过
+                    ctx.beginPath()
+                    ctx.arc(cx, cy, radius * 0.985, h0 + 0.015, h1 - 0.015)
+                    ctx.lineWidth = Math.max(3.0, radius * 0.020)
+                    ctx.lineCap = "round"
+                    ctx.strokeStyle = "rgba(255,247,224," + (0.50 * glowA).toFixed(3) + ")"
+                    ctx.stroke()
+                    ctx.restore()
+                }
+
                 // 3. 放射文字：选项多时整体外移、字号缩小并留出上下间距
                 // 使用通用 sans-serif，避免 Canvas 字体库找不到品牌字体时回退成默认 10px
                 var crowded = count > 8
@@ -765,6 +860,32 @@ Item {
         }
     }
 
+    // 落定光环：跟随 resultPulse 轻微放大淡出，不重绘 Canvas（只做一次矩形缩放）
+    Rectangle {
+        id: resultHalo
+
+        anchors.centerIn: parent
+        width: wheelRoot.discRadius * 2 + wheelRoot.ringWidth + 22
+        height: width
+        radius: width / 2
+        color: Theme.transparent
+        border.width: 2
+        border.color: Theme.goldBright
+        opacity: Math.min(1.0, wheelRoot.resultPulse) * 0.42
+        scale: 0.97 + Math.min(1.2, wheelRoot.resultPulse) * 0.055
+        visible: wheelRoot.landedSector >= 0 && opacity > 0.01
+        z: 2
+
+        Rectangle {
+            anchors.fill: parent
+            anchors.margins: -7
+            radius: width / 2
+            color: Theme.transparent
+            border.width: 1
+            border.color: Theme.withAlpha(Theme.goldBright, 0.48)
+        }
+    }
+
     // ═════════════════════════════════════════════════════════════
     // 中心轴：暖白宣纸/玉盘 + 鎏金外圈 + 青玉内环 + 墨绿「签」
     // ═════════════════════════════════════════════════════════════
@@ -904,7 +1025,7 @@ Item {
 
             anchors.centerIn: parent
             text: "签"
-            color: "#15564D"
+            color: Theme.primaryPressed
             font.family: Theme.fontFamily
             font.pixelSize: Math.max(22, Math.round(hub.width * 0.30))
             font.weight: Font.Bold
@@ -934,6 +1055,9 @@ Item {
         y: wheelRoot.outerMargin - wheelRoot.pointerPadding - 10
         z: 10
         visible: wheelRoot.showPointer
+        // 落定回弹由 SpringValue 驱动（平移缩放只影响观感，不参与落点计算）
+        scale: pointerSpring.value
+        transformOrigin: Item.Center
 
         Canvas {
             anchors.fill: parent
@@ -1003,10 +1127,10 @@ Item {
                 var tipY2 = tipY - inset * 1.15
 
                 var jadeFill = ctx.createLinearGradient(0, topY2 - r2, 0, tipY2)
-                jadeFill.addColorStop(0.0, "#4FBCA4")
-                jadeFill.addColorStop(0.38, "#2F917C")
-                jadeFill.addColorStop(0.78, "#1F6F65")
-                jadeFill.addColorStop(1.0, "#15584F")
+                jadeFill.addColorStop(0.0, "#56C4AC")
+                jadeFill.addColorStop(0.38, "#389A87")
+                jadeFill.addColorStop(0.78, "#2D7D6E")
+                jadeFill.addColorStop(1.0, "#1D5F55")
 
                 dropPath(ctx, cx, topY2, r2, tipY2)
                 ctx.fillStyle = jadeFill

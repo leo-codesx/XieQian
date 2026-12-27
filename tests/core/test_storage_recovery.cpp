@@ -16,6 +16,11 @@ namespace {
 // QSqlDatabase 加载驱动插件需要 QCoreApplication 实例；Catch2 的 main 不创建它
 QCoreApplication &testApplication()
 {
+    // 同一进程内同时链接 backend / storage 测试时，复用已存在的实例；
+    // QCoreApplication 只允许一个，重复构造会在进程退出析构阶段崩溃。
+    if (QCoreApplication *existing = QCoreApplication::instance()) {
+        return *existing;
+    }
     static int argc = 1;
     static char appName[] = "xieqian-tests";
     static char *argv[] = {appName, nullptr};

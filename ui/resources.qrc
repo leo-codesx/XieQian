@@ -1,0 +1,13 @@
+<!DOCTYPE RCC>
+<RCC version="1.0">
+    <!--
+        V1.3.0 起 QML 文件由 qt_add_qml_module 注册并预编译（资源路径仍为 qrc:/ui/qml/...），
+        本文件只承载图标、音效、贴图等非 QML 资源；prefix="/ui" 保持 qrc:/ui/assets/... 不变。
+        新增 QML 无需在这里登记（ui/qml 下的 *.qml / *.js 由 CMake glob 自动纳入）。
+    -->
+    <qresource prefix="/ui">
+        <file>assets/app-icon-512.png</file>
+        <file>audio/spin.wav</file>
+        <file>audio/win.wav</file>
+    </qresource>
+</RCC>

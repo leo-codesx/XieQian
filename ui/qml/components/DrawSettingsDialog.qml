@@ -3,12 +3,15 @@ import QtQuick
 import ".."
 
 /*!
-    抽奖规则对话框（墨玉金签）：抽取人数（1–10）与三种中签策略。
+    抽奖规则对话框 · V1.3.0（iOS 玻璃弹层）：抽取人数（1–10）与三种中签策略。
 
     由 HomePage 顶部的规则 chip 挂载，写入 backendBridge.updateDrawSettings，
-    设置会随 Config 表持久化，下次启动仍然生效。
-    V1.2.8：移除旧权重提示；保留 opened / count / selected / applying 属性与
-    open() / close() / apply() 行为。
+    设置随 Config 持久化，下次启动仍然生效。
+    V1.3.0：
+    - 浅色玻璃弹层（GlassPanel：柔影 + 顶部高光 + 细边 + 金线 + 朱砂角饰），轻压暗遮罩
+    - 弹簧进出（打开 0.34 / damping 1.0；关闭更快 0.25 / 0.98），三档窗口（1000×680 / 1200×800）均适配
+    - 保留 opened / count / selected / applying 属性与 open() / close() / apply() 行为；
+      防连点 applying、Esc 关闭、策略选择与抽取人数逻辑不变。
 */
 Item {
     id: dialogRoot
@@ -20,10 +23,26 @@ Item {
     property bool applying: false
 
     anchors.fill: parent
-    visible: opacity > 0.001
-    opacity: opened ? 1.0 : 0.0
+    visible: opened || opacity > 0.012
+    opacity: revealSpring.value
     z: 200
     focus: opened
+
+    // 弹簧入场/退场：打开 0.34 / 1.0，关闭更快（0.25 / 0.98）
+    SpringValue {
+        id: revealSpring
+
+        target: dialogRoot.opened ? 1.0 : 0.0
+        response: dialogRoot.opened ? Theme.springResponseDialog : 0.25
+        dampingFraction: dialogRoot.opened ? Theme.springDampingDialog : 0.98
+        reduceMotion: !dialogRoot.motionEnabled
+    }
+
+    readonly property bool motionEnabled: {
+        if (typeof backendBridge !== "undefined" && backendBridge)
+            return backendBridge.motionEnabled !== false
+        return true
+    }
 
     Keys.onEscapePressed: function(event) {
         dialogRoot.close()
@@ -56,17 +75,10 @@ Item {
         close()
     }
 
-    Behavior on opacity {
-        NumberAnimation {
-            duration: Theme.durationFast
-            easing.type: Easing.OutCubic
-        }
-    }
-
-    // 墨色遮罩 + 中心暖金微光
+    // 轻度压暗遮罩：轻压暗、保留空间连续感（不再整屏重墨）
     Rectangle {
         anchors.fill: parent
-        color: Theme.overlay
+        color: Theme.withAlpha(Theme.ink, 0.26)
 
         MouseArea {
             anchors.fill: parent
@@ -74,9 +86,10 @@ Item {
         }
     }
 
+    // 柔光底：青玉 + 鎏金径向微光，为玻璃弹层提供可折射的暖底
     Canvas {
         anchors.fill: parent
-        opacity: 0.85
+        opacity: 0.9
 
         onWidthChanged: requestPaint()
         onHeightChanged: requestPaint()
@@ -92,125 +105,148 @@ Item {
 
             var cx = width / 2
             var cy = height / 2
-            var glow = ctx.createRadialGradient(cx, cy, 0, cx, cy, Math.max(width, height) * 0.45)
-            glow.addColorStop(0.0, "rgba(231,189,121,0.20)")
-            glow.addColorStop(0.42, "rgba(30,110,99,0.10)")
-            glow.addColorStop(1.0, "rgba(11,33,31,0)")
+            var maxSide = Math.max(width, height)
+            var glow = ctx.createRadialGradient(cx, cy, 0, cx, cy, maxSide * 0.48)
+            glow.addColorStop(0.0, "rgba(255,246,225,0.22)")
+            glow.addColorStop(0.36, "rgba(216,178,106,0.14)")
+            glow.addColorStop(0.64, "rgba(60,154,136,0.12)")
+            glow.addColorStop(1.0, "rgba(14,42,38,0)")
             ctx.fillStyle = glow
             ctx.fillRect(0, 0, width, height)
+
+            // 细金环：与欢迎弹窗同一套语言
+            for (var ring = 0; ring < 2; ++ring) {
+                ctx.beginPath()
+                ctx.arc(cx, cy, Math.min(width, height) * (0.38 + ring * 0.09), 0, Math.PI * 2)
+                ctx.lineWidth = 1
+                ctx.strokeStyle = ring === 0 ? "rgba(231,189,121,0.22)" : "rgba(231,189,121,0.10)"
+                ctx.stroke()
+            }
         }
     }
 
-    // 暖白宣纸卡片 + 双层金线 + 朱砂角饰
-    Rectangle {
+    // 浅色玻璃卡片：柔影 + 顶部高光 + 金线 + 朱砂角饰
+    GlassPanel {
         id: card
 
         anchors.centerIn: parent
         width: Math.min(480, dialogRoot.width - 64)
-        height: body.implicitHeight + 56
-        radius: Theme.radiusDialog
-        gradient: Theme.paperGradient
-        border.width: 1
-        border.color: Theme.withAlpha(Theme.gold, 0.62)
-        scale: dialogRoot.opened ? 1.0 : 0.95
+        radius: Theme.radiusDialog + 2
+        strong: true
+        // 近暖白玻璃：保留玻璃高光/描边/柔影，同时避免深色舞台透出干扰文字
+        tint: Qt.rgba(0.992, 0.984, 0.968, 0.965)
+        shadowEnabled: true
+        shadowStrength: 2.4
+        padding: 28
+        spacing: 0
+        z: 5
 
-        Behavior on scale {
-            NumberAnimation {
-                duration: Theme.durationNormal
-                easing.type: Easing.OutCubic
-            }
+        // 入场 0.94→1 + 轻微上浮（值由 revealSpring 驱动，可中断）
+        scale: 0.94 + 0.06 * Math.min(1.0, revealSpring.value)
+        transform: Translate {
+            y: (1 - Math.min(1.0, revealSpring.value)) * 14
         }
 
-        // 吃掉卡片空白处的点击，避免穿透到遮罩把对话框关掉（按钮与选项仍在上层）
-        MouseArea {
+        // 绝对定位装饰：内层金线、左上朱砂小印、右上关闭按钮
+        overlayData: Item {
             anchors.fill: parent
-            onClicked: {}
-        }
-
-        // 内层金线
-        Rectangle {
-            anchors.fill: parent
-            anchors.margins: 8
-            radius: Theme.radiusDialog - 8
-            color: Theme.transparent
-            border.width: 1
-            border.color: Theme.withAlpha(Theme.gold, 0.26)
-        }
-
-        // 左上朱砂小印
-        Rectangle {
-            width: 34
-            height: 34
-            radius: 9
-            x: 20
-            y: 20
-            rotation: -7
-            gradient: Gradient {
-                orientation: Gradient.Vertical
-                GradientStop { position: 0.0; color: "#C95743" }
-                GradientStop { position: 1.0; color: "#A13A2C" }
-            }
-            border.width: 1
-            border.color: Theme.withAlpha(Theme.goldBright, 0.8)
-
-            Text {
-                anchors.centerIn: parent
-                text: "规"
-                color: Theme.onHero
-                font.family: Theme.fontFamily
-                font.pixelSize: 16
-                font.weight: Font.Bold
-            }
-        }
-
-        // 关闭
-        Item {
-            width: 30
-            height: 30
-            anchors.top: parent.top
-            anchors.right: parent.right
-            anchors.topMargin: 16
-            anchors.rightMargin: 16
 
             Rectangle {
                 anchors.fill: parent
-                radius: 15
-                color: closeMouse.containsMouse ? Theme.surfacePressed : Theme.transparent
+                anchors.margins: 8
+                radius: Theme.radiusDialog - 5
+                color: Theme.transparent
+                border.width: 1
+                border.color: Theme.withAlpha(Theme.gold, 0.28)
+            }
 
-                Behavior on color {
-                    ColorAnimation {
-                        duration: Theme.durationFast
-                        easing.type: Easing.OutCubic
-                    }
+            // 左上朱砂小印
+            Rectangle {
+                width: 34
+                height: 34
+                radius: 9
+                x: 20
+                y: 20
+                rotation: -7
+                gradient: Gradient {
+                    orientation: Gradient.Vertical
+                    GradientStop { position: 0.0; color: Theme.cinnabar }
+                    GradientStop { position: 1.0; color: Theme.cinnabarHover }
+                }
+                border.width: 1
+                border.color: Theme.withAlpha(Theme.goldBright, 0.82)
+
+                Text {
+                    anchors.centerIn: parent
+                    text: "规"
+                    color: Theme.onHero
+                    font.family: Theme.fontFamily
+                    font.pixelSize: 16
+                    font.weight: Font.Bold
                 }
             }
 
-            Text {
-                anchors.centerIn: parent
-                text: "×"
-                color: closeMouse.containsMouse ? Theme.textPrimary : Theme.textSecondary
-                font.family: Theme.fontFamily
-                font.pixelSize: 20
-            }
+            // 关闭（SpringValue 悬停/按压反馈）
+            Item {
+                id: closeButton
 
-            MouseArea {
-                id: closeMouse
-                anchors.fill: parent
-                hoverEnabled: true
-                cursorShape: Qt.PointingHandCursor
-                onClicked: dialogRoot.close()
+                width: 30
+                height: 30
+                anchors.top: parent.top
+                anchors.right: parent.right
+                anchors.topMargin: 16
+                anchors.rightMargin: 16
+                scale: closeSpring.value
+
+                SpringValue {
+                    id: closeSpring
+                    target: closeMouse.pressed ? 0.92 : (closeMouse.containsMouse ? 1.06 : 1.0)
+                    response: Theme.springResponseButton
+                    dampingFraction: Theme.springDampingButton
+                    reduceMotion: !dialogRoot.motionEnabled
+                }
+
+                Component.onCompleted: closeSpring.snap()
+
+                Rectangle {
+                    anchors.fill: parent
+                    radius: 15
+                    color: closeMouse.containsMouse ? Theme.surfacePressed : Theme.transparent
+                    border.width: 1
+                    border.color: closeMouse.containsMouse
+                                  ? Theme.withAlpha(Theme.gold, 0.45)
+                                  : Theme.transparent
+
+                    Behavior on color {
+                        ColorAnimation {
+                            duration: Theme.durationFast
+                            easing.type: Easing.OutCubic
+                        }
+                    }
+                }
+
+                Text {
+                    anchors.centerIn: parent
+                    text: "×"
+                    color: closeMouse.containsMouse ? Theme.textPrimary : Theme.textSecondary
+                    font.family: Theme.fontFamily
+                    font.pixelSize: 20
+                }
+
+                MouseArea {
+                    id: closeMouse
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: dialogRoot.close()
+                }
             }
         }
 
         Column {
             id: body
 
-            anchors.left: parent.left
-            anchors.right: parent.right
-            anchors.top: parent.top
-            anchors.leftMargin: 28
-            anchors.rightMargin: 28
-            anchors.topMargin: 28
+            width: parent.width
             spacing: 14
 
             // 标题区
@@ -227,7 +263,7 @@ Item {
 
                     Text {
                         text: "DRAW RULES · 抽签"
-                        color: Theme.gold
+                        color: Theme.goldText
                         font.family: Theme.fontFamily
                         font.pixelSize: Theme.fontMicro
                         font.weight: Theme.weightDemiBold
@@ -259,7 +295,7 @@ Item {
                 width: parent.width
                 height: 68
                 radius: Theme.radiusControl + 2
-                color: Theme.withAlpha(Theme.goldSoft, 0.62)
+                color: Theme.goldSoft
                 border.width: 1
                 border.color: Theme.withAlpha(Theme.gold, 0.30)
 
@@ -351,7 +387,7 @@ Item {
                         border.width: 1
                         border.color: strategyRow.isSelected
                                       ? Theme.withAlpha(Theme.primary, 0.85)
-                                      : Theme.withAlpha(Theme.border, 0.95)
+                                      : Theme.border
 
                         Behavior on color {
                             ColorAnimation {
@@ -393,7 +429,7 @@ Item {
                             border.width: 1
                             border.color: strategyRow.isSelected
                                           ? Theme.withAlpha(Theme.goldBright, 0.7)
-                                          : Theme.withAlpha(Theme.border, 0.9)
+                                          : Theme.border
 
                             Text {
                                 anchors.centerIn: parent
@@ -433,7 +469,7 @@ Item {
                             }
                         }
 
-                        // 右上角选中勾
+                        // 右上角选中勾（SpringValue 弹出，克制）
                         Rectangle {
                             width: 18
                             height: 18
@@ -444,6 +480,17 @@ Item {
                             anchors.rightMargin: 10
                             color: Theme.primary
                             opacity: strategyRow.isSelected ? 1.0 : 0.0
+                            scale: checkSpring.value
+
+                            SpringValue {
+                                id: checkSpring
+                                target: strategyRow.isSelected ? 1.0 : 0.0
+                                response: Theme.springResponseButton
+                                dampingFraction: Theme.springDampingButton
+                                reduceMotion: !dialogRoot.motionEnabled
+                            }
+
+                            Component.onCompleted: checkSpring.snap()
 
                             Behavior on opacity {
                                 OpacityAnimator {
@@ -525,6 +572,17 @@ Item {
         width: 38
         height: 38
         opacity: enabled ? 1.0 : 0.35
+        scale: pressSpring.value
+
+        SpringValue {
+            id: pressSpring
+            target: mouse.pressed ? 0.94 : (mouse.containsMouse ? 1.06 : 1.0)
+            response: Theme.springResponseButton
+            dampingFraction: Theme.springDampingButton
+            reduceMotion: !dialogRoot.motionEnabled
+        }
+
+        Component.onCompleted: pressSpring.snap()
 
         Behavior on opacity {
             OpacityAnimator {
@@ -579,14 +637,28 @@ Item {
         signal clicked()
 
         height: 42
-        scale: mouse.pressed ? 0.96 : (mouse.containsMouse ? 1.015 : 1.0)
+        scale: pressSpring.value
 
-        // 按压缩放：跨度 4%，交给渲染线程
-        Behavior on scale {
-            ScaleAnimator {
-                duration: Theme.durationFast
-                easing.type: Easing.OutCubic
-            }
+        SpringValue {
+            id: pressSpring
+            target: mouse.pressed ? 0.96 : (mouse.containsMouse ? 1.015 : 1.0)
+            response: Theme.springResponseButton
+            dampingFraction: Theme.springDampingButton
+            reduceMotion: !dialogRoot.motionEnabled
+        }
+
+        Component.onCompleted: pressSpring.snap()
+
+        // 主按钮柔影
+        Rectangle {
+            visible: action.primary
+            anchors.fill: parent
+            anchors.topMargin: 7
+            anchors.bottomMargin: -6
+            anchors.leftMargin: 10
+            anchors.rightMargin: 10
+            radius: height / 2
+            color: Theme.withAlpha(Theme.primaryPressed, 0.30)
         }
 
         Rectangle {
@@ -600,20 +672,20 @@ Item {
                 }
                 GradientStop {
                     position: 1.0
-                    color: action.primary ? Theme.primaryEnd : Theme.surface
+                    color: action.primary ? Theme.primaryEnd : Theme.surfaceAlt
                 }
             }
             border.width: 1
             border.color: action.primary
                           ? Theme.withAlpha(Theme.goldBright, 0.62)
-                          : Theme.withAlpha(Theme.gold, 0.36)
+                          : Theme.border
         }
 
         // 顶部高光
         Rectangle {
             anchors.fill: parent
             radius: height / 2
-            opacity: action.primary ? 1.0 : 0.0
+            opacity: action.primary ? 1.0 : 0.55
             gradient: Gradient {
                 orientation: Gradient.Vertical
                 GradientStop { position: 0.0; color: Qt.rgba(1, 1, 1, 0.22) }
@@ -625,8 +697,8 @@ Item {
         Rectangle {
             anchors.fill: parent
             radius: height / 2
-            color: action.primary ? Theme.white : Theme.goldSoft
-            opacity: mouse.containsMouse ? (action.primary ? 0.12 : 0.55) : 0.0
+            color: action.primary ? Theme.white : Theme.primarySoft
+            opacity: mouse.containsMouse ? (action.primary ? 0.12 : 0.8) : 0.0
 
             // 悬停高光：底色固定、只有 opacity 在动，可交给渲染线程
             Behavior on opacity {

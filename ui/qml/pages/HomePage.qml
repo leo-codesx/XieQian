@@ -1,5 +1,4 @@
 import QtQuick
-import QtQuick.Controls
 import QtQuick.Layouts
 import QtQuick.Window
 
@@ -7,12 +6,16 @@ import ".."
 import "../components"
 
 /*!
-    抽奖主页面 · 墨玉金签。
-    - 深墨绿「签运舞台」：极光/星点/同心金环/转盘光晕与轨道；规则 chip 做玻璃金边
+    抽奖主页面 · V1.3.0（iOS 浅色页面 + 深色「签运舞台」内容层）。
+    - 浅色画布上悬浮一层玻璃控制坞（状态 + 主 CTA）；舞台仍是深墨绿品牌内容层：
+      极光/星点/同心金环/转盘光晕与轨道，柔影 + 顶部高光 + 28 圆角
+    - 顶部左右玻璃 chip：抽奖规则（人数/策略）与「祈愿模式」入口（navigate(8)）
     - 转盘保留同级功能：转盘切换、规则、空状态占位扇区、Space 快捷键、防连抽置灰、
       自定义转盘右键/长按删除、抽奖结果锁
     - 自定义转盘由 backendBridge.drawCustomOption() 用后端系统随机源抽取并写入历史/审计
-    - 底部状态与「开启好签」主 CTA 保持原有功能
+    - V1.3.0 性能：refreshRosterOptions 直接读 participants[i].effectiveWeight，
+      WheelItem 只读 weights；旋转/抽签期间 setWheelSpinning(true) 通知后端写冻结，
+      finishDraw/endDrawLock/safetyTimer/isEmptyChanged/异常路径统一 setWheelSpinning(false)
 */
 Item {
     id: page
@@ -104,6 +107,14 @@ Item {
                 + (customWheel ? " · 右键或长按标签可删除" : "")
     }
     readonly property bool animationEnabled: backendBridge.motionEnabled
+    // 祈愿模式入口：后端属性缺失时默认显示（桩环境 / 旧后端兼容）
+    readonly property bool genshinAvailable: {
+        if (typeof backendBridge === "undefined" || !backendBridge)
+            return false
+        if (typeof backendBridge.genshinModeEnabled === "undefined")
+            return true
+        return backendBridge.genshinModeEnabled !== false
+    }
     // 供 Shortcut 等非 Item 对象使用：直接写 Window.window 会解析到 Shortcut 自身，
     // 运行时报 “Window.window only supports types derived from Item”
     readonly property var hostWindow: Window.window
@@ -120,9 +131,13 @@ Item {
             if (participants[i].enabled) {
                 list.push(String(participants[i].name))
                 ids.push(String(participants[i].id))
-                // 直接向后端查询有效权重：等概率恒为 1，防连抽给已中签者 0，
-                // 加权策略下取静态权重，保证扇区宽度就是真实中奖概率
-                var weight = Number(backendBridge.getEffectiveWeight(String(participants[i].id)))
+                // V1.3.0：后端已把有效权重（等概率恒为 1、防连抽给已中签者 0、
+                // 加权取静态权重）随 participants 一并下发，这里直接读快照，
+                // 不再逐人调用 getEffectiveWeight()，避免绑定链上的 N 次跨 C++ 查询。
+                var rawWeight = participants[i].effectiveWeight
+                if (rawWeight === undefined || rawWeight === null)
+                    rawWeight = participants[i].enabled ? 1 : 0
+                var weight = Number(rawWeight)
                 weights.push(isFinite(weight) && weight >= 0 ? weight : 0)
                 drawn.push(participants[i].isDrawn === true)
             }
@@ -164,6 +179,14 @@ Item {
         deleteWheelDialog.open()
     }
 
+    // 祈愿模式入口：Main 的 navigate() 在 V1.3.0 已 clamp 到 8 并映射 GenshinPage
+    function openGenshin() {
+        if (busy)
+            return
+        if (Window.window && typeof Window.window.navigate === "function")
+            Window.window.navigate(8)
+    }
+
     function confirmDeleteWheel() {
         var name = deleteTargetName
         deleteTargetName = ""
@@ -193,6 +216,7 @@ Item {
             if (wheelOptions.length === 0) {
                 busy = false
                 drawLock = false
+                setWheelSpinning(false)
                 return
             }
 
@@ -202,6 +226,7 @@ Item {
             if (picked.length === 0) {
                 busy = false
                 drawLock = false
+                setWheelSpinning(false)
                 return
             }
             pendingWinners = [picked]
@@ -222,6 +247,7 @@ Item {
             if (winners.length === 0) {
                 busy = false
                 drawLock = false
+                setWheelSpinning(false)
                 return
             }
 
@@ -232,6 +258,8 @@ Item {
                 pendingIndex = 0
         }
 
+        // 转盘旋转期间通知后端进入写冻结（debounce 落盘与 WAL checkpoint 推迟）
+        setWheelSpinning(true)
         wheelItem.startSpin(pendingIndex)
         if (!animationEnabled) {
             page.finishDraw()
@@ -273,6 +301,8 @@ Item {
     }
 
     function finishDraw() {
+        // 无论是否 busy，落定即解除写冻结（重复调用安全）
+        setWheelSpinning(false)
         if (!busy)
             return
 
@@ -301,7 +331,15 @@ Item {
     }
 
     function endDrawLock() {
+        setWheelSpinning(false)
         drawLock = false
+    }
+
+    // 向后端同步「转盘/动画进行中」写冻结状态；旧后端或桩环境无此方法时静默跳过
+    function setWheelSpinning(spinning) {
+        if (typeof backendBridge !== "undefined" && backendBridge
+                && typeof backendBridge.setWheelSpinning === "function")
+            backendBridge.setWheelSpinning(spinning)
     }
 
     function goToImport() {
@@ -311,9 +349,11 @@ Item {
     }
 
     onIsEmptyChanged: {
+        setWheelSpinning(false)
         if (isEmpty) {
             busy = false
             drawLock = false
+            rosterRefreshPending = false
             lastWinners = []
             pendingWinners = []
             if (safetyTimer)
@@ -321,6 +361,12 @@ Item {
             if (Window.window && typeof Window.window.closeResult === "function")
                 Window.window.closeResult()
         }
+    }
+
+    // 删除确认是页面内玻璃弹层；页面被切走（侧栏导航）时自动收起，回来不残留确认框
+    onVisibleChanged: {
+        if (!visible && typeof deleteWheelDialog !== "undefined" && deleteWheelDialog.opened)
+            deleteWheelDialog.reject()
     }
 
     Component.onCompleted: {
@@ -339,13 +385,14 @@ Item {
         anchors.fill: parent
         anchors.margins: Theme.pagePadding
 
-        // 底部操作区
+        // 底部操作区：浅色玻璃控制坞（状态 + 主 CTA），悬浮在浅色画布上
         Column {
             id: footer
-            width: parent.width
+            width: Math.min(parent.width, 680)
             anchors.horizontalCenter: parent.horizontalCenter
             anchors.bottom: parent.bottom
             spacing: 12
+            z: 3
 
             Item {
                 width: parent.width
@@ -395,11 +442,11 @@ Item {
                         visible: !page.busy && !page.isEmpty
                         Layout.alignment: Qt.AlignVCenter
                         Layout.preferredWidth: 52
-                        Layout.preferredHeight: 22
-                        radius: 7
+                        Layout.preferredHeight: 20
+                        radius: 6
                         color: Theme.surface
                         border.width: 1
-                        border.color: Theme.withAlpha(Theme.gold, 0.42)
+                        border.color: Theme.border
 
                         Text {
                             anchors.centerIn: parent
@@ -443,7 +490,7 @@ Item {
                                ? 0.95
                                : (importLinkMouse.containsMouse ? 1.02 : 1.0)
 
-                        // 缩放只影响观感，没有其它绑定读中间值 → 改用渲染线程 Animator
+                        // 缩放只影响观感，没有其它绑定读中间值 → 先用渲染线程 Animator
                         Behavior on scale {
                             ScaleAnimator {
                                 duration: Theme.durationFast
@@ -479,6 +526,22 @@ Item {
             }
         }
 
+        // 控制坞玻璃底板：GlassPanel 提供柔影 + 顶部高光 + 极细描边（内容层不使用玻璃）
+        GlassPanel {
+            id: footerGlass
+
+            anchors.fill: footer
+            anchors.leftMargin: -18
+            anchors.rightMargin: -18
+            anchors.topMargin: -10
+            anchors.bottomMargin: -10
+            radius: 28
+            strong: false
+            shadowEnabled: true
+            shadowStrength: 1.1
+            z: 2
+        }
+
         // ── 签运舞台：深墨绿渐变 + 极光/星点 + 金线角饰 ──
         Rectangle {
             id: stageCard
@@ -490,11 +553,12 @@ Item {
             anchors.right: parent.right
             anchors.bottom: footer.top
             anchors.bottomMargin: 18
-            radius: Theme.radiusCard + 2
+            radius: Theme.radiusDialog + 2
             gradient: Theme.heroGradient
             border.width: 1
             border.color: Theme.withAlpha(Theme.gold, 0.42)
             clip: true
+            z: 1
 
             // 舞台背景：极光、星点、金线角饰、淡金「签」水印
             Canvas {
@@ -616,6 +680,24 @@ Item {
                         ctx.lineTo(cx0, cy0 + dy * len)
                         ctx.stroke()
                     }
+                }
+            }
+
+            // 舞台顶部玻璃高光：1px 亮边 + 极淡的白色内晕，让深色内容层有“玻璃台面”边缘
+            Rectangle {
+                anchors.top: parent.top
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.topMargin: 1
+                anchors.leftMargin: 34
+                anchors.rightMargin: 34
+                height: 1
+                z: 3
+                gradient: Gradient {
+                    orientation: Gradient.Horizontal
+                    GradientStop { position: 0.0; color: Theme.transparent }
+                    GradientStop { position: 0.5; color: Qt.rgba(1, 1, 1, 0.46) }
+                    GradientStop { position: 1.0; color: Theme.transparent }
                 }
             }
 
@@ -939,8 +1021,131 @@ Item {
                 }
             }
 
-            // 右上角抽奖规则入口：玻璃金边 chip，人数与策略对用户始终可见、可改
-            Rectangle {
+            // 左上角「祈愿模式」入口：浅色玻璃胶囊，仅后端启用祈愿模式（或属性缺失）时显示
+            Item {
+                id: genshinEntry
+
+                visible: page.genshinAvailable
+                anchors.top: parent.top
+                anchors.left: parent.left
+                anchors.topMargin: 14
+                anchors.leftMargin: 14
+                width: genshinLabel.implicitWidth + 59
+                height: 34
+                opacity: page.busy ? 0.55 : 1.0
+                z: 5
+
+                Behavior on opacity {
+                    OpacityAnimator {
+                        duration: Theme.durationFast
+                        easing.type: Easing.OutCubic
+                    }
+                }
+
+                // 柔影：让浅色玻璃胶囊浮在深色舞台上
+                Rectangle {
+                    anchors.fill: parent
+                    anchors.topMargin: 5
+                    anchors.bottomMargin: -5
+                    anchors.leftMargin: 2
+                    anchors.rightMargin: 2
+                    radius: height / 2
+                    color: Theme.withAlpha(Theme.ink, 0.42)
+                }
+
+                Rectangle {
+                    id: genshinBg
+
+                    anchors.fill: parent
+                    radius: height / 2
+                    color: genshinMouse.containsMouse ? Qt.rgba(1, 1, 1, 0.94) : Qt.rgba(1, 1, 1, 0.82)
+                    border.width: 1
+                    border.color: genshinMouse.containsMouse
+                                  ? Theme.withAlpha(Theme.primary, 0.58)
+                                  : Theme.withAlpha(Theme.gold, 0.58)
+
+                    Behavior on color {
+                        ColorAnimation {
+                            duration: Theme.durationFast
+                            easing.type: Easing.OutCubic
+                        }
+                    }
+                    Behavior on border.color {
+                        ColorAnimation {
+                            duration: Theme.durationFast
+                            easing.type: Easing.OutCubic
+                        }
+                    }
+
+                    // 顶部玻璃高光
+                    Rectangle {
+                        anchors.top: parent.top
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.topMargin: 1
+                        anchors.leftMargin: 14
+                        anchors.rightMargin: 14
+                        height: 1
+                        radius: 0.5
+                        color: Theme.white
+                        opacity: 0.75
+                    }
+                }
+
+                Text {
+                    id: genshinSpark
+                    anchors.left: parent.left
+                    anchors.leftMargin: 14
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: "✦"
+                    color: Theme.gold
+                    font.family: Theme.fontFamily
+                    font.pixelSize: 12
+                }
+
+                Text {
+                    id: genshinLabel
+                    anchors.left: genshinSpark.right
+                    anchors.leftMargin: 7
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: "祈愿模式"
+                    color: genshinMouse.containsMouse ? Theme.primary : Theme.textPrimary
+                    font.family: Theme.fontFamily
+                    font.pixelSize: Theme.fontMicro + 1
+                    font.weight: Font.DemiBold
+                    font.letterSpacing: 0.4
+
+                    Behavior on color {
+                        ColorAnimation {
+                            duration: Theme.durationFast
+                            easing.type: Easing.OutCubic
+                        }
+                    }
+                }
+
+                Text {
+                    anchors.right: parent.right
+                    anchors.rightMargin: 12
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: "›"
+                    color: genshinMouse.containsMouse ? Theme.primary : Theme.gold
+                    font.family: Theme.fontFamily
+                    font.pixelSize: 15
+                    font.weight: Font.DemiBold
+                }
+
+                MouseArea {
+                    id: genshinMouse
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    enabled: !page.busy
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: page.openGenshin()
+                }
+            }
+
+            // 右上角抽奖规则入口：浅色玻璃胶囊，人数与策略对用户始终可见、可改
+            Item {
                 id: rulesChip
 
                 anchors.top: parent.top
@@ -948,21 +1153,55 @@ Item {
                 anchors.topMargin: 14
                 anchors.rightMargin: 14
                 width: rulesLabel.implicitWidth + 56
-                height: 32
-                radius: 16
-                color: rulesMouse.containsMouse
-                       ? Theme.withAlpha(Theme.goldBright, 0.20)
-                       : Theme.withAlpha(Theme.onHero, 0.07)
-                border.width: 1
-                border.color: rulesMouse.containsMouse
-                              ? Theme.withAlpha(Theme.goldBright, 0.80)
-                              : Theme.withAlpha(Theme.goldBright, 0.46)
+                height: 34
                 z: 5
 
-                Behavior on color {
-                    ColorAnimation {
-                        duration: Theme.durationFast
-                        easing.type: Easing.OutCubic
+                // 柔影
+                Rectangle {
+                    anchors.fill: parent
+                    anchors.topMargin: 5
+                    anchors.bottomMargin: -5
+                    anchors.leftMargin: 2
+                    anchors.rightMargin: 2
+                    radius: height / 2
+                    color: Theme.withAlpha(Theme.ink, 0.42)
+                }
+
+                Rectangle {
+                    id: rulesBg
+
+                    anchors.fill: parent
+                    radius: height / 2
+                    color: rulesMouse.containsMouse ? Qt.rgba(1, 1, 1, 0.94) : Qt.rgba(1, 1, 1, 0.82)
+                    border.width: 1
+                    border.color: rulesMouse.containsMouse
+                                  ? Theme.withAlpha(Theme.primary, 0.58)
+                                  : Theme.withAlpha(Theme.gold, 0.58)
+
+                    Behavior on color {
+                        ColorAnimation {
+                            duration: Theme.durationFast
+                            easing.type: Easing.OutCubic
+                        }
+                    }
+                    Behavior on border.color {
+                        ColorAnimation {
+                            duration: Theme.durationFast
+                            easing.type: Easing.OutCubic
+                        }
+                    }
+
+                    Rectangle {
+                        anchors.top: parent.top
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.topMargin: 1
+                        anchors.leftMargin: 14
+                        anchors.rightMargin: 14
+                        height: 1
+                        radius: 0.5
+                        color: Theme.white
+                        opacity: 0.75
                     }
                 }
 
@@ -976,7 +1215,7 @@ Item {
                     anchors.left: parent.left
                     anchors.leftMargin: 16
                     anchors.verticalCenter: parent.verticalCenter
-                    color: Theme.goldBright
+                    color: Theme.gold
                 }
 
                 Text {
@@ -985,11 +1224,18 @@ Item {
                     anchors.leftMargin: 9
                     anchors.verticalCenter: parent.verticalCenter
                     text: "抽奖规则 · " + page.rulesSummary
-                    color: Theme.goldBright
+                    color: rulesMouse.containsMouse ? Theme.primary : Theme.textPrimary
                     font.family: Theme.fontFamily
                     font.pixelSize: Theme.fontMicro
                     font.weight: Font.DemiBold
                     font.letterSpacing: 0.3
+
+                    Behavior on color {
+                        ColorAnimation {
+                            duration: Theme.durationFast
+                            easing.type: Easing.OutCubic
+                        }
+                    }
                 }
 
                 MouseArea {
@@ -1005,6 +1251,20 @@ Item {
                 }
             }
         }
+
+        // 舞台柔影：贴住浅色画布，建立深色内容层悬浮的景深（不启用 layer / 模糊）
+        Rectangle {
+            id: stageShadow
+
+            anchors.fill: stageCard
+            anchors.topMargin: 24
+            anchors.bottomMargin: -16
+            anchors.leftMargin: -8
+            anchors.rightMargin: -8
+            radius: stageCard.radius + 8
+            color: Theme.withAlpha(Theme.ink, 0.18)
+            z: 0
+        }
     }
 
     // 抽奖规则：抽取人数（1–10）与策略选择
@@ -1013,111 +1273,212 @@ Item {
         anchors.fill: parent
     }
 
-    // 右键 / 长按自定义标签触发的删除确认
-    Dialog {
+    // 右键 / 长按自定义标签触发的删除确认（自绘玻璃弹层：轻压暗遮罩 + GlassPanel + 弹簧）
+    Item {
         id: deleteWheelDialog
 
-        parent: Overlay.overlay
-        anchors.centerIn: parent
-        modal: true
-        width: 404
-        padding: 26
+        anchors.fill: parent
+        z: 300
+        visible: opened || opacity > 0.012
+        opacity: revealSpring.value
+        focus: opened
 
-        background: Rectangle {
-            radius: Theme.radiusDialog
-            gradient: Theme.paperGradient
-            border.width: 1
-            border.color: Theme.withAlpha(Theme.gold, 0.62)
+        property bool opened: false
 
-            Rectangle {
+        signal accepted()
+        signal rejected()
+
+        function open() {
+            opened = true
+            forceActiveFocus()
+        }
+
+        function close() {
+            opened = false
+        }
+
+        function accept() {
+            if (!opened)
+                return
+            opened = false
+            accepted()
+        }
+
+        function reject() {
+            if (!opened)
+                return
+            opened = false
+            rejected()
+        }
+
+        SpringValue {
+            id: revealSpring
+            target: deleteWheelDialog.opened ? 1.0 : 0.0
+            response: deleteWheelDialog.opened ? Theme.springResponseDialog : 0.25
+            dampingFraction: deleteWheelDialog.opened ? Theme.springDampingDialog : 0.98
+            reduceMotion: !page.animationEnabled
+        }
+
+        Keys.onEscapePressed: function(event) {
+            deleteWheelDialog.reject()
+            event.accepted = true
+        }
+
+        // 轻度压暗遮罩：点空白处 = 再想想
+        Rectangle {
+            anchors.fill: parent
+            color: Theme.withAlpha(Theme.ink, 0.26)
+
+            MouseArea {
                 anchors.fill: parent
-                anchors.margins: 7
-                radius: Theme.radiusDialog - 7
-                color: Theme.transparent
-                border.width: 1
-                border.color: Theme.withAlpha(Theme.gold, 0.26)
+                onClicked: deleteWheelDialog.reject()
             }
         }
 
-        contentItem: Column {
-            width: 404 - 52
-            spacing: 14
+        // 青玉/鎏金柔光：为玻璃弹层提供暖底
+        Canvas {
+            anchors.fill: parent
+            opacity: 0.9
 
-            Item {
-                width: parent.width
-                height: 34
+            onWidthChanged: requestPaint()
+            onHeightChanged: requestPaint()
+            Component.onCompleted: requestPaint()
+
+            onPaint: {
+                if (width <= 0 || height <= 0)
+                    return
+
+                var ctx = getContext("2d")
+                ctx.setTransform(1, 0, 0, 1, 0, 0)
+                ctx.clearRect(0, 0, width, height)
+
+                var cx = width / 2
+                var cy = height / 2
+                var maxSide = Math.max(width, height)
+                var glow = ctx.createRadialGradient(cx, cy, 0, cx, cy, maxSide * 0.42)
+                glow.addColorStop(0.0, "rgba(255,246,225,0.22)")
+                glow.addColorStop(0.36, "rgba(216,178,106,0.14)")
+                glow.addColorStop(0.64, "rgba(60,154,136,0.12)")
+                glow.addColorStop(1.0, "rgba(14,42,38,0)")
+                ctx.fillStyle = glow
+                ctx.fillRect(0, 0, width, height)
+            }
+        }
+
+        GlassPanel {
+            id: deleteCard
+
+            anchors.centerIn: parent
+            width: Math.min(420, deleteWheelDialog.width - 80)
+            radius: Theme.radiusDialog + 2
+            strong: true
+            tint: Qt.rgba(0.992, 0.984, 0.968, 0.965)
+            shadowEnabled: true
+            shadowStrength: 2.2
+            padding: 26
+            spacing: 0
+            z: 5
+
+            scale: 0.94 + 0.06 * Math.min(1.0, revealSpring.value)
+            transform: Translate {
+                y: (1 - Math.min(1.0, revealSpring.value)) * 12
+            }
+
+            overlayData: Item {
+                anchors.fill: parent
 
                 Rectangle {
-                    id: deleteSeal
-
-                    width: 28
-                    height: 28
-                    radius: 8
-                    anchors.left: parent.left
-                    anchors.verticalCenter: parent.verticalCenter
-                    gradient: Gradient {
-                        orientation: Gradient.Vertical
-                        GradientStop { position: 0.0; color: "#C95743" }
-                        GradientStop { position: 1.0; color: "#A13A2C" }
-                    }
+                    anchors.fill: parent
+                    anchors.margins: 8
+                    radius: Theme.radiusDialog - 5
+                    color: Theme.transparent
                     border.width: 1
-                    border.color: Theme.withAlpha(Theme.goldBright, 0.78)
+                    border.color: Theme.withAlpha(Theme.gold, 0.28)
+                }
+            }
+
+            Column {
+                id: deleteBody
+
+                width: parent.width
+                spacing: 14
+
+                Item {
+                    width: parent.width
+                    height: 34
+
+                    Rectangle {
+                        id: deleteSeal
+
+                        width: 28
+                        height: 28
+                        radius: 8
+                        anchors.left: parent.left
+                        anchors.verticalCenter: parent.verticalCenter
+                        gradient: Gradient {
+                            orientation: Gradient.Vertical
+                            GradientStop { position: 0.0; color: Theme.cinnabar }
+                            GradientStop { position: 1.0; color: Theme.cinnabarHover }
+                        }
+                        border.width: 1
+                        border.color: Theme.withAlpha(Theme.goldBright, 0.78)
+
+                        Text {
+                            anchors.centerIn: parent
+                            text: "签"
+                            color: Theme.onHero
+                            font.family: Theme.fontFamily
+                            font.pixelSize: 15
+                            font.weight: Font.Bold
+                        }
+                    }
 
                     Text {
-                        anchors.centerIn: parent
-                        text: "签"
-                        color: Theme.onHero
+                        anchors.left: deleteSeal.right
+                        anchors.leftMargin: 12
+                        anchors.right: parent.right
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: "删掉「" + page.deleteTargetName + "」这个转盘？"
+                        color: Theme.textPrimary
                         font.family: Theme.fontFamily
-                        font.pixelSize: 15
-                        font.weight: Font.Bold
+                        font.pixelSize: Theme.fontH2
+                        font.weight: Font.DemiBold
+                        elide: Text.ElideRight
                     }
                 }
 
                 Text {
-                    anchors.left: deleteSeal.right
-                    anchors.leftMargin: 12
-                    anchors.right: parent.right
-                    anchors.verticalCenter: parent.verticalCenter
-                    text: "删掉「" + page.deleteTargetName + "」这个转盘？"
-                    color: Theme.textPrimary
+                    width: parent.width
+                    text: "删掉就找不回来了，抽过的记录还在。"
+                    color: Theme.textSecondary
                     font.family: Theme.fontFamily
-                    font.pixelSize: Theme.fontH2
-                    font.weight: Font.DemiBold
-                    elide: Text.ElideRight
+                    font.pixelSize: Theme.fontBody
+                    wrapMode: Text.WordWrap
                 }
-            }
 
-            Text {
-                width: parent.width
-                text: "删掉就找不回来了，抽过的记录还在。"
-                color: Theme.textSecondary
-                font.family: Theme.fontFamily
-                font.pixelSize: Theme.fontBody
-                wrapMode: Text.WordWrap
-            }
+                Item {
+                    width: parent.width
+                    height: 42
 
-            Item {
-                width: parent.width
-                height: 42
+                    Row {
+                        anchors.right: parent.right
+                        anchors.verticalCenter: parent.verticalCenter
+                        spacing: 10
 
-                Row {
-                    anchors.right: parent.right
-                    anchors.verticalCenter: parent.verticalCenter
-                    spacing: 10
+                        DialogButton {
+                            width: 96
+                            height: 42
+                            label: "再想想"
+                            onClicked: deleteWheelDialog.reject()
+                        }
 
-                    DialogButton {
-                        width: 96
-                        height: 42
-                        label: "再想想"
-                        onClicked: deleteWheelDialog.reject()
-                    }
-
-                    DialogButton {
-                        width: 96
-                        height: 42
-                        label: "删掉"
-                        danger: true
-                        onClicked: deleteWheelDialog.accept()
+                        DialogButton {
+                            width: 96
+                            height: 42
+                            label: "删掉"
+                            danger: true
+                            onClicked: deleteWheelDialog.accept()
+                        }
                     }
                 }
             }
@@ -1132,7 +1493,11 @@ Item {
         interval: 7000
         repeat: false
         // 动画异常中断时也要把已经抽出的结果交给用户
-        onTriggered: page.finishDraw()
+        onTriggered: {
+            // 异常路径同样解除写冻结，再交给 finishDraw 统一收尾
+            page.setWheelSpinning(false)
+            page.finishDraw()
+        }
     }
 
     Shortcut {
@@ -1196,7 +1561,7 @@ Item {
     }
 
     // ─────────────────────────────────────────────────────────────
-    // 对话框按钮：暖白描金 / 朱砂确认
+    // 对话框按钮：浅色玻璃描金 / 朱砂确认（SpringValue 按压反馈）
     // ─────────────────────────────────────────────────────────────
     component DialogButton: Item {
         id: button
@@ -1207,14 +1572,17 @@ Item {
 
         width: 96
         height: 42
-        scale: mouse.pressed ? 0.96 : (mouse.containsMouse ? 1.015 : 1.0)
+        scale: pressSpring.value
 
-        Behavior on scale {
-            ScaleAnimator {
-                duration: Theme.durationFast
-                easing.type: Easing.OutCubic
-            }
+        SpringValue {
+            id: pressSpring
+            target: mouse.pressed ? 0.96 : (mouse.containsMouse ? 1.015 : 1.0)
+            response: Theme.springResponseButton
+            dampingFraction: Theme.springDampingButton
+            reduceMotion: !page.animationEnabled
         }
+
+        Component.onCompleted: pressSpring.snap()
 
         Rectangle {
             anchors.fill: parent
@@ -1223,24 +1591,37 @@ Item {
                 orientation: Gradient.Horizontal
                 GradientStop {
                     position: 0.0
-                    color: button.danger ? "#B43E30" : Theme.surface
+                    color: button.danger ? Theme.cinnabar : Theme.surface
                 }
                 GradientStop {
                     position: 1.0
-                    color: button.danger ? "#C9763F" : Theme.surface
+                    color: button.danger ? "#C97E4C" : Theme.surfaceAlt
                 }
             }
             border.width: 1
             border.color: button.danger
                           ? Theme.withAlpha(Theme.goldBright, 0.66)
-                          : Theme.withAlpha(Theme.gold, 0.42)
+                          : Theme.border
+        }
+
+        // 顶部玻璃高光：危险按钮更明显，浅色按钮只留一层极淡白边
+        Rectangle {
+            anchors.fill: parent
+            radius: height / 2
+            opacity: button.danger ? 1.0 : 0.55
+            gradient: Gradient {
+                orientation: Gradient.Vertical
+                GradientStop { position: 0.0; color: Qt.rgba(1, 1, 1, 0.26) }
+                GradientStop { position: 0.48; color: Qt.rgba(1, 1, 1, 0.02) }
+                GradientStop { position: 1.0; color: Qt.rgba(0, 0, 0, 0.08) }
+            }
         }
 
         Rectangle {
             anchors.fill: parent
             radius: height / 2
-            color: button.danger ? Theme.white : Theme.goldSoft
-            opacity: mouse.containsMouse ? (button.danger ? 0.14 : 0.65) : 0.0
+            color: button.danger ? Theme.white : Theme.primarySoft
+            opacity: mouse.containsMouse ? (button.danger ? 0.14 : 0.8) : 0.0
 
             Behavior on opacity {
                 OpacityAnimator {
@@ -1270,7 +1651,7 @@ Item {
     }
 
     // ─────────────────────────────────────────────────────────────
-    // 主操作按钮：朱砂→暖金渐变 + 鎏金描边 + 柔光脉冲
+    // 主操作按钮：朱砂→暖金品牌渐变 + 鎏金描边 + 柔光脉冲 + SpringValue 按压
     // ─────────────────────────────────────────────────────────────
     component PrimaryDrawButton: Item {
         id: button
@@ -1287,19 +1668,24 @@ Item {
 
         enabled: active
         opacity: active ? 1.0 : 0.42
-        scale: mouse.pressed && active ? 0.96 : (mouse.containsMouse && active ? 1.018 : 1.0)
+        scale: pressSpring.value
+
+        SpringValue {
+            id: pressSpring
+            target: (mouse.pressed && button.active)
+                    ? 0.96
+                    : ((mouse.containsMouse && button.active) ? 1.018 : 1.0)
+            response: Theme.springResponseButton
+            dampingFraction: Theme.springDampingButton
+            reduceMotion: !page.animationEnabled
+        }
+
+        Component.onCompleted: pressSpring.snap()
 
         // 可用性/按压反馈只改观感，中间值没有别的绑定读取 → 渲染线程 Animator
         Behavior on opacity {
             OpacityAnimator {
                 duration: Theme.durationNormal
-                easing.type: Easing.OutCubic
-            }
-        }
-
-        Behavior on scale {
-            ScaleAnimator {
-                duration: Theme.durationFast
                 easing.type: Easing.OutCubic
             }
         }
@@ -1354,6 +1740,18 @@ Item {
             }
         }
 
+        // 底部柔影：让主 CTA 悬浮在玻璃控制坞之上
+        Rectangle {
+            anchors.fill: parent
+            anchors.topMargin: 10
+            anchors.bottomMargin: -8
+            anchors.leftMargin: 14
+            anchors.rightMargin: 14
+            radius: height / 2
+            color: Theme.withAlpha(Theme.cinnabar, 0.26)
+            opacity: button.active ? 1.0 : 0.35
+        }
+
         // 本体：朱砂 → 暖金
         Rectangle {
             id: buttonBody
@@ -1362,9 +1760,9 @@ Item {
             radius: height / 2
             gradient: Gradient {
                 orientation: Gradient.Horizontal
-                GradientStop { position: 0.0; color: "#B43E30" }
-                GradientStop { position: 0.55; color: "#C9763F" }
-                GradientStop { position: 1.0; color: "#D08A45" }
+                GradientStop { position: 0.0; color: Theme.cinnabar }
+                GradientStop { position: 0.55; color: "#C97E4C" }
+                GradientStop { position: 1.0; color: "#D5A45C" }
             }
             border.width: 1
             border.color: Theme.withAlpha(Theme.goldBright, 0.74)
@@ -1430,8 +1828,8 @@ Item {
                 rotation: 45
                 anchors.left: parent.left
                 anchors.verticalCenter: parent.verticalCenter
-                color: Theme.onHero
-                opacity: 0.92
+                color: Theme.goldBright
+                opacity: 0.96
             }
 
             Text {

@@ -4,12 +4,15 @@ import QtQuick.Window
 import ".."
 
 /*!
-    中奖贺卡 · 墨玉金签版。
+    中奖贺卡 · V1.3.0（iOS 暖白内容卡 + 柔影 + 金线，叠在墨色遮罩之上）。
     - 全屏墨色半透明遮罩 + 径向金/青光晕 + 开场中心光爆
-    - 暖白宣纸贺卡：双层金线、朱砂「好运」角饰、顶部「签」印、小标题与副文案
+    - 暖白纸面贺卡：28 圆角、柔影、顶部玻璃高光、双层金线、朱砂「好运」角饰与「签」印
     - 单人中奖超大渐变姓名；多人中奖网格（≤4 人 2 列、5 人以上 3 列，超高可滚动）
-    - 三段式庆典飘带：长缎带 / 纸屑 / 金箔粒子，错峰下落，3.4s 后整层卸载
-    - 主按钮「再抽一次」朱砂→暖金渐变，次按钮「收下好运」
+    - 三段式庆典飘带：长缎带 / 纸屑 / 金箔粒子（已按性能预算减量），3.4s 后整层卸载；
+      motionEnabled=false 时整层不挂载，卡片直接落位
+    - 入场/退场用 SpringValue 驱动（打开 0.34 / damping 1.0；关闭更快 0.25 / 0.98），
+      卡片 scale 0.94→1 + opacity + 轻微上浮
+    - 主按钮「再抽一次」朱砂→暖金渐变，次按钮「收下好运」暖白玻璃描金
     公开接口保持：opened / winnerNames / quote / multi / open(names) / close() /
     continueDrawing() / closeRequested / continueRequested。
 */
@@ -91,20 +94,23 @@ Item {
         "#2F917C", "#2B6E8F", "#F3E3BE", "#6B3F5E"
     ]
 
-    opacity: opened ? 1.0 : 0.0
-    visible: opacity > 0.001
-    focus: opened
-
     signal closeRequested()
     signal continueRequested()
 
-    Behavior on opacity {
-        enabled: resultCard.motionEnabled
-        NumberAnimation {
-            duration: Theme.durationNormal
-            easing.type: Easing.OutCubic
-        }
+    // 弹簧入场/退场：打开 0.34 / 1.0，关闭更快（0.25 / 0.98）；减少动效时直接 snap
+    SpringValue {
+        id: revealSpring
+
+        target: resultCard.opened ? 1.0 : 0.0
+        response: resultCard.opened ? Theme.springResponseDialog : 0.25
+        dampingFraction: resultCard.opened ? Theme.springDampingDialog : 0.98
+        reduceMotion: !resultCard.motionEnabled
     }
+
+    opacity: revealSpring.value
+    // 关闭尾声（透明度 < 1.2%）就隐藏并放行底层点击，避免不可见的遮罩继续拦截操作
+    visible: opened || opacity > 0.012
+    focus: opened
 
     function open(names) {
         var list = []
@@ -340,8 +346,31 @@ Item {
     }
 
     // ─────────────────────────────────────────────────────────────
-    // 贺卡：暖白宣纸 + 双层金线 + 朱砂角饰
+    // 贺卡：暖白纸面 + 柔影 + 顶部玻璃高光 + 双层金线 + 朱砂角饰
     // ─────────────────────────────────────────────────────────────
+    // 卡片柔影：暖墨大低透明度，让暖白卡在墨色遮罩上浮起
+    Rectangle {
+        anchors.fill: card
+        anchors.topMargin: 20
+        anchors.bottomMargin: -18
+        anchors.leftMargin: 8
+        anchors.rightMargin: 8
+        radius: card.radius + 6
+        color: Theme.withAlpha(Theme.black, 0.44)
+        z: 4
+    }
+
+    // 外圈暖金光晕（极细）：与金色描边一起构成“金线”细节
+    Rectangle {
+        anchors.fill: card
+        anchors.margins: -5
+        radius: card.radius + 5
+        color: Theme.transparent
+        border.width: 1
+        border.color: Theme.withAlpha(Theme.goldBright, 0.32)
+        z: 4
+    }
+
     Rectangle {
         id: card
 
@@ -350,18 +379,28 @@ Item {
         anchors.centerIn: parent
         width: resultCard.cardWidth
         height: Math.min(resultCard.height - 32, Math.max(320, 28 + content.implicitHeight))
-        radius: 24
+        radius: Theme.radiusDialog + 2
         gradient: Theme.paperGradient
         border.width: 1
         border.color: Theme.withAlpha(Theme.gold, 0.68)
-        scale: resultCard.motionEnabled && !resultCard.opened ? 0.94 : 1.0
+        // 入场 0.94→1 + 轻微上浮；值由 revealSpring 驱动，可中断
+        scale: 0.94 + 0.06 * Math.min(1.0, revealSpring.value)
+        transform: Translate {
+            y: (1 - Math.min(1.0, revealSpring.value)) * 12
+        }
         z: 5
 
-        Behavior on scale {
-            enabled: resultCard.motionEnabled
-            NumberAnimation {
-                duration: 320
-                easing.type: Easing.OutCubic
+        // 顶部玻璃高光：暖白纸面上的一层柔亮，避免大卡片发闷
+        Rectangle {
+            anchors.fill: parent
+            anchors.margins: 1
+            radius: parent.radius - 1
+            gradient: Gradient {
+                orientation: Gradient.Vertical
+                GradientStop { position: 0.0; color: Qt.rgba(1, 1, 1, 0.68) }
+                GradientStop { position: 0.18; color: Qt.rgba(1, 1, 1, 0.18) }
+                GradientStop { position: 0.42; color: Qt.rgba(1, 1, 1, 0.0) }
+                GradientStop { position: 1.0; color: Qt.rgba(0, 0, 0, 0.03) }
             }
         }
 
@@ -392,8 +431,8 @@ Item {
             z: 2
             gradient: Gradient {
                 orientation: Gradient.Vertical
-                GradientStop { position: 0.0; color: "#C95743" }
-                GradientStop { position: 1.0; color: "#A13A2C" }
+                GradientStop { position: 0.0; color: Theme.cinnabar }
+                GradientStop { position: 1.0; color: Theme.cinnabarHover }
             }
             border.width: 1
             border.color: Theme.withAlpha(Theme.goldBright, 0.85)
@@ -409,8 +448,10 @@ Item {
             }
         }
 
-        // 关闭按钮
+        // 关闭按钮（SpringValue 悬停/按压反馈）
         Item {
+            id: closeButton
+
             width: 32
             height: 32
             anchors.top: parent.top
@@ -418,6 +459,17 @@ Item {
             anchors.topMargin: 15
             anchors.rightMargin: 15
             z: 3
+            scale: closeSpring.value
+
+            SpringValue {
+                id: closeSpring
+                target: closeMouse.pressed ? 0.92 : (closeMouse.containsMouse ? 1.06 : 1.0)
+                response: Theme.springResponseButton
+                dampingFraction: Theme.springDampingButton
+                reduceMotion: !resultCard.motionEnabled
+            }
+
+            Component.onCompleted: closeSpring.snap()
 
             Rectangle {
                 anchors.fill: parent
@@ -595,8 +647,8 @@ Item {
                     height: 88
                     text: resultCard.firstWinner
                     fontPixelSize: 58
-                    startColor: "#1E6E63"
-                    endColor: "#C08F4B"
+                    startColor: Theme.primary
+                    endColor: Theme.gold
                     shadowed: true
                 }
 
@@ -667,9 +719,9 @@ Item {
                                        : (card.contentWidth - 20) / 3
                                 height: 48
                                 radius: 14
-                                color: "#FFFDF8"
+                                color: Theme.surface
                                 border.width: 1
-                                border.color: Theme.withAlpha(Theme.gold, 0.46)
+                                border.color: Theme.withAlpha(Theme.gold, 0.42)
 
                                 Rectangle {
                                     anchors.left: parent.left
@@ -685,8 +737,8 @@ Item {
                                     anchors.fill: parent
                                     text: modelData
                                     fontPixelSize: 22
-                                    startColor: "#1E6E63"
-                                    endColor: "#B8893A"
+                                    startColor: Theme.primary
+                                    endColor: Theme.gold
                                 }
                             }
                         }
@@ -808,8 +860,9 @@ Item {
             anchors.fill: parent
 
             // ── 第一层：长缎带（渐变 + 缎面高光 + 横向漂移 + 缓慢翻飞）──
+            // V1.3.0 性能：粒子总量由 12/28/24 减到 10/20/16，仍保留三层错峰庆典感
             Repeater {
-                model: 12
+                model: 10
 
                 delegate: Rectangle {
                     id: ribbon
@@ -893,7 +946,7 @@ Item {
 
             // ── 第二层：纸屑（暖色小方片，带白边高光）──
             Repeater {
-                model: 28
+                model: 20
 
                 delegate: Rectangle {
                     id: paper
@@ -963,7 +1016,7 @@ Item {
 
             // ── 第三层：金箔粒子（更小更亮，带金边与旋转闪烁）──
             Repeater {
-                model: 24
+                model: 16
 
                 delegate: Rectangle {
                     id: foil
@@ -1104,9 +1157,19 @@ Item {
         height: 46
         enabled: true
         opacity: enabled ? 1.0 : 0.45
-        scale: mouse.pressed && enabled
-               ? 0.96
-               : (mouse.containsMouse && enabled ? 1.015 : 1.0)
+        scale: pressSpring.value
+
+        SpringValue {
+            id: pressSpring
+            target: (mouse.pressed && button.enabled)
+                    ? 0.96
+                    : ((mouse.containsMouse && button.enabled) ? 1.015 : 1.0)
+            response: Theme.springResponseButton
+            dampingFraction: Theme.springDampingButton
+            reduceMotion: !resultCard.motionEnabled
+        }
+
+        Component.onCompleted: pressSpring.snap()
 
         Behavior on opacity {
             NumberAnimation {
@@ -1115,12 +1178,16 @@ Item {
             }
         }
 
-        // 按压/悬停缩放（0.96 / 1.015 ↔ 1.0）：跨度很小，交给渲染线程
-        Behavior on scale {
-            ScaleAnimator {
-                duration: Theme.durationFast
-                easing.type: Easing.OutCubic
-            }
+        // 主按钮柔影：暖金落在暖白纸面上
+        Rectangle {
+            visible: button.primary
+            anchors.fill: parent
+            anchors.topMargin: 8
+            anchors.bottomMargin: -7
+            anchors.leftMargin: 10
+            anchors.rightMargin: 10
+            radius: height / 2
+            color: Theme.withAlpha(Theme.cinnabar, 0.28)
         }
 
         // 主按钮外圈金晕
@@ -1159,11 +1226,11 @@ Item {
             radius: height / 2
             gradient: Gradient {
                 orientation: Gradient.Vertical
-                GradientStop { position: 0.0; color: "#FFFEFA" }
-                GradientStop { position: 1.0; color: "#F7EFDE" }
+                GradientStop { position: 0.0; color: Theme.surface }
+                GradientStop { position: 1.0; color: Theme.surfaceAlt }
             }
             border.width: 1
-            border.color: Theme.withAlpha(Theme.gold, 0.52)
+            border.color: Theme.withAlpha(Theme.gold, 0.55)
         }
 
         // 顶部高光

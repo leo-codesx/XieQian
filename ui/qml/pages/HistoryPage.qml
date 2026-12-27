@@ -7,11 +7,14 @@ import ".."
 import "../components"
 
 /*!
-    历史记录页 · V1.2.8「墨玉金签」。
+    历史记录页 · V1.3.0「iOS 现代艺术 / Liquid Glass」。
+    - 异步加载：优先 backendBridge.requestHistory(requestId) + historyReady 信号，
+      后端未提供异步接口（旧后端 / 桩环境）或超时未回包时自动回退 getHistory() 同步读取
     - 顶部历史概览：总记录数、今日记录、覆盖人数、最近一次时间全部由记录实时计算
-    - 时间轴式行卡片：左侧日期轨道 + 渐变头像 + 姓名 + 已选中徽标 + 完整时间
+    - 时间轴式行卡片：左侧日期轨道 + 渐变头像 + 姓名 + 序号 + 已选中徽标 + 完整时间
     - 保留清空历史确认、刷新与空状态；空状态给出「去抽一次」入口
-    - delegate 只读刷新时算好的字段，滚动 / 重建行不调用重型 JS
+    - 性能：ListView 动态 cacheBuffer（默认 500，滚动 / flick 中提升到 2000），
+      reuseItems: true；delegate 只读刷新时算好的字段，滚动 / 重建行不调用重型 JS
 */
 Item {
     id: page
@@ -20,23 +23,52 @@ Item {
 
     property var records: []
     property int todayCount: 0
+    readonly property bool reducedMotion: (typeof backendBridge !== "undefined" && backendBridge)
+                                         ? backendBridge.motionEnabled === false : false
     property int uniqueCount: 0
     property string latestLabel: "—"
+    // 异步历史加载态：仅首屏 / 无数据时显示骨架；有旧数据时保留列表并在标题区显示同步提示
+    property bool loading: false
+    property string activeRequestId: ""
+    property int requestSerial: 0
 
     readonly property int recordCount: records.length
 
+    // 触发一次刷新：有异步接口走异步（带超时回退），否则直接同步读取
     function refresh() {
-        var source = backendBridge.getHistory()
+        if (typeof backendBridge.requestHistory === "function"
+                && typeof backendBridge.historyReady !== "undefined") {
+            requestSerial += 1
+            activeRequestId = "history-" + requestSerial
+            loading = true
+            fallbackTimer.restart()
+            backendBridge.requestHistory(activeRequestId)
+            return
+        }
+        loadSync()
+    }
+
+    // 旧后端 / 异步不可用时的同步回退
+    function loadSync() {
+        fallbackTimer.stop()
+        activeRequestId = ""
+        loading = false
+        applyHistory(backendBridge.getHistory())
+    }
+
+    // 把原始历史记录整理成 delegate 直接可读的字段（头像首字、时间拆分、序号、配色）
+    function applyHistory(source) {
+        var list = source || []
         var decorated = []
         var today = todayString()
         var yesterday = yesterdayString()
         var uniqueMap = {}
         var unique = 0
         var todayCounter = 0
+        var total = list.length
 
-        // 头像首字、时间拆分、日期标签与配色在刷数据时算好一次，delegate 只读字段
-        for (var i = 0; i < source.length; ++i) {
-            var item = source[i]
+        for (var i = 0; i < total; ++i) {
+            var item = list[i]
             var name = String(item.name || "")
             var time = String(item.time || "")
             var parts = splitTime(time, today, yesterday)
@@ -51,6 +83,7 @@ Item {
             decorated.push({
                 "name": name,
                 "time": time,
+                "seq": pad4(total - i),
                 "initial": initialOf(name),
                 "tone": toneOf(name),
                 "dayLabel": parts.dayLabel,
@@ -62,10 +95,18 @@ Item {
         todayCount = todayCounter
         uniqueCount = unique
         latestLabel = decorated.length > 0 ? shortTime(decorated[0].time) : "—"
+        loading = false
     }
 
     function pad2(value) {
         return value < 10 ? "0" + value : String(value)
+    }
+
+    function pad4(value) {
+        var text = String(value)
+        while (text.length < 4)
+            text = "0" + text
+        return text
     }
 
     function todayString() {
@@ -136,6 +177,31 @@ Item {
         }
     }
 
+    // 仅在后端提供 historyReady 信号时连接，旧后端 / 桩环境不产生运行时告警
+    Connections {
+        target: (typeof backendBridge !== "undefined" && backendBridge
+                 && typeof backendBridge.historyReady !== "undefined") ? backendBridge : null
+
+        function onHistoryReady(requestId, history) {
+            if (requestId !== page.activeRequestId)
+                return
+            fallbackTimer.stop()
+            page.activeRequestId = ""
+            page.applyHistory(history)
+        }
+    }
+
+    // 异步请求超时兜底：后端未回包时用 getHistory() 同步读取，避免永远停在骨架屏
+    Timer {
+        id: fallbackTimer
+        interval: 1500
+        repeat: false
+        onTriggered: {
+            if (page.loading)
+                page.loadSync()
+        }
+    }
+
     // 页面重新显示时再取一次：结果弹窗刚关闭就切过来也能看到最新记录
     onVisibleChanged: {
         if (visible)
@@ -171,10 +237,40 @@ Item {
                 anchors.verticalCenter: parent.verticalCenter
                 spacing: 10
 
+                // 已有旧数据时的轻量同步提示（不打断列表）
+                Row {
+                    visible: page.loading && page.recordCount > 0
+                    anchors.verticalCenter: parent.verticalCenter
+                    spacing: 6
+
+                    Rectangle {
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: 6
+                        height: 6
+                        radius: 3
+                        color: Theme.primary
+
+                        SequentialAnimation on opacity {
+                            running: parent.visible && !page.reducedMotion
+                            loops: Animation.Infinite
+                            NumberAnimation { from: 0.35; to: 1.0; duration: 520; easing.type: Easing.InOutSine }
+                            NumberAnimation { from: 1.0; to: 0.35; duration: 520; easing.type: Easing.InOutSine }
+                        }
+                    }
+
+                    Text {
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: "同步中…"
+                        color: Theme.textTertiary
+                        font.family: Theme.fontFamily
+                        font.pixelSize: Theme.fontMicro
+                    }
+                }
+
                 Rectangle {
                     id: clearButton
 
-                    width: clearLabel.implicitWidth + 28
+                    width: clearLabel.implicitWidth + 30
                     height: 32
                     radius: 16
                     enabled: page.recordCount > 0
@@ -212,6 +308,7 @@ Item {
 
                     MouseArea {
                         id: clearMouse
+                        objectName: "clearHistoryButton"
                         anchors.fill: parent
                         hoverEnabled: true
                         cursorShape: clearButton.enabled
@@ -227,21 +324,17 @@ Item {
         }
 
         // ─────────────────────────────────────────────────────────
-        // 历史概览：深墨 hero + 今日 / 覆盖 / 最近一次
+        // 历史概览：浅色玻璃卡 + 青玉徽记 + 今日 / 覆盖 / 最近一次
         // ─────────────────────────────────────────────────────────
-        Rectangle {
+        GlassPanel {
             id: overview
             anchors.top: header.bottom
             anchors.left: parent.left
             anchors.right: parent.right
-            height: 104
-            radius: 20
-            gradient: Theme.heroGradient
-            border.width: 1
-            border.color: Theme.withAlpha(Theme.gold, 0.42)
-            clip: true
+            padding: 18
+            radius: Theme.radiusCard
 
-            Canvas {
+            backgroundData: Canvas {
                 id: overviewDecor
                 anchors.fill: parent
                 onWidthChanged: requestPaint()
@@ -260,8 +353,8 @@ Item {
                         ctx.beginPath()
                         ctx.arc(0, 0, 82 + ring * 34, 0, Math.PI * 2)
                         ctx.lineWidth = 1
-                        ctx.strokeStyle = ring === 0 ? "rgba(231,189,121,0.14)"
-                                                     : "rgba(231,189,121,0.06)"
+                        ctx.strokeStyle = ring === 0 ? "rgba(184,148,63,0.20)"
+                                                     : "rgba(184,148,63,0.09)"
                         ctx.stroke()
                     }
                     ctx.restore()
@@ -272,31 +365,45 @@ Item {
                         ctx.beginPath()
                         ctx.arc(0, 0, 64 + arc * 30, Math.PI * 1.25, Math.PI * 1.85)
                         ctx.lineWidth = 1
-                        ctx.strokeStyle = "rgba(47,145,124,0.16)"
+                        ctx.strokeStyle = "rgba(45,125,110,0.18)"
                         ctx.stroke()
                     }
                     ctx.restore()
                 }
             }
 
-            Row {
-                anchors.left: parent.left
-                anchors.leftMargin: 20
-                anchors.verticalCenter: parent.verticalCenter
+            RowLayout {
+                width: parent.width
+                height: 64
+                implicitHeight: 64
                 spacing: 12
 
                 Rectangle {
-                    width: 46
-                    height: 46
-                    radius: 14
-                    color: Theme.withAlpha(Theme.goldBright, 0.14)
+                    Layout.alignment: Qt.AlignVCenter
+                    width: 48
+                    height: 48
+                    radius: 15
+                    gradient: Theme.primaryGradient
                     border.width: 1
                     border.color: Theme.withAlpha(Theme.goldBright, 0.55)
+
+                    Rectangle {
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.top: parent.top
+                        anchors.leftMargin: 7
+                        anchors.rightMargin: 7
+                        anchors.topMargin: 3
+                        height: 10
+                        radius: 5
+                        color: Theme.white
+                        opacity: 0.16
+                    }
 
                     Text {
                         anchors.centerIn: parent
                         text: "史"
-                        color: Theme.goldBright
+                        color: Theme.onHero
                         font.family: Theme.fontFamily
                         font.pixelSize: 20
                         font.weight: Font.Bold
@@ -304,78 +411,86 @@ Item {
                 }
 
                 Column {
-                    anchors.verticalCenter: parent.verticalCenter
+                    Layout.fillWidth: true
+                    Layout.alignment: Qt.AlignVCenter
                     spacing: 3
 
-                    Text {
-                        text: "历史足迹"
-                        color: Theme.goldBright
-                        font.family: Theme.fontFamily
-                        font.pixelSize: Theme.fontMicro
-                        font.weight: Font.DemiBold
-                        font.letterSpacing: 1.6
+                    Row {
+                        spacing: 6
+
+                        Rectangle {
+                            width: 6
+                            height: 6
+                            radius: 3
+                            color: Theme.gold
+                            anchors.verticalCenter: parent.verticalCenter
+                        }
+
+                        Text {
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: "历史足迹"
+                            color: Theme.goldText
+                            font.family: Theme.fontFamily
+                            font.pixelSize: Theme.fontMicro
+                            font.weight: Font.DemiBold
+                            font.letterSpacing: 1.8
+                        }
                     }
 
                     Text {
+                        width: parent.width
                         text: "共 " + page.recordCount + " 条记录"
-                        color: Theme.onHero
+                        color: Theme.textPrimary
                         font.family: Theme.fontFamily
                         font.pixelSize: 25
                         font.weight: Font.Bold
+                        elide: Text.ElideRight
                     }
 
                     Text {
+                        width: parent.width
                         text: "保留最近 10000 条记录 · 只存在本机"
-                        color: Theme.onHeroFaint
+                        color: Theme.textSecondary
                         font.family: Theme.fontFamily
                         font.pixelSize: Theme.fontMicro
+                        elide: Text.ElideRight
                     }
                 }
-            }
 
-            Row {
-                anchors.right: parent.right
-                anchors.rightMargin: 20
-                anchors.verticalCenter: parent.verticalCenter
-                height: 46
-                spacing: 0
+                Row {
+                    Layout.alignment: Qt.AlignVCenter
+                    height: 46
+                    spacing: 0
 
-                HistoryStat {
-                    cellWidth: 76
-                    value: String(page.todayCount)
-                    label: "今日记录"
-                }
+                    HistoryStat {
+                        cellWidth: 76
+                        value: String(page.todayCount)
+                        label: "今日记录"
+                        valueColor: Theme.primary
+                    }
 
-                Rectangle {
-                    width: 1
-                    height: 28
-                    anchors.verticalCenter: parent.verticalCenter
-                    color: Theme.withAlpha(Theme.onHero, 0.14)
-                }
+                    StatDivider {}
 
-                HistoryStat {
-                    cellWidth: 76
-                    value: String(page.uniqueCount)
-                    label: "覆盖人数"
-                }
+                    HistoryStat {
+                        cellWidth: 76
+                        value: String(page.uniqueCount)
+                        label: "覆盖人数"
+                    }
 
-                Rectangle {
-                    width: 1
-                    height: 28
-                    anchors.verticalCenter: parent.verticalCenter
-                    color: Theme.withAlpha(Theme.onHero, 0.14)
-                }
+                    StatDivider {}
 
-                HistoryStat {
-                    cellWidth: 116
-                    value: page.latestLabel
-                    label: "最近一次"
+                    HistoryStat {
+                        cellWidth: 120
+                        value: page.latestLabel
+                        label: "最近一次"
+                        valueColor: Theme.goldText
+                    }
                 }
             }
         }
 
         // ─────────────────────────────────────────────────────────
-        // 时间轴列表 / 空状态
+        // 时间轴列表 / 加载骨架 / 空状态
         // ─────────────────────────────────────────────────────────
         Item {
             id: listArea
@@ -391,8 +506,14 @@ Item {
                 visible: page.recordCount > 0
                 clip: true
                 spacing: 8
-                cacheBuffer: 2000
+                // 动态缓存：静止 500、滚动 / flick 2000，结束回落；默认开启行复用
+                cacheBuffer: 500
+                onFlickStarted: cacheBuffer = 2000
+                onFlickEnded: cacheBuffer = 500
+                onMovementStarted: cacheBuffer = 2000
+                onMovementEnded: cacheBuffer = 500
                 boundsBehavior: Flickable.StopAtBounds
+                reuseItems: true
                 model: page.records
 
                 ScrollBar.vertical: AppScrollBar {
@@ -474,7 +595,7 @@ Item {
                         // 1px 描边替代投影：列表滚动时不再额外开图层
                         border.width: 1
                         border.color: cardHover.hovered
-                                      ? Theme.borderStrong
+                                      ? Theme.withAlpha(Theme.primary, 0.32)
                                       : Theme.hairline
 
                         // 悬停跟踪：卡片无点击行为，只用 HoverHandler 做视觉反馈
@@ -496,6 +617,14 @@ Item {
                             }
                         }
 
+                        SpringValue {
+                            id: avatarSpring
+                            target: cardHover.hovered ? 1.06 : 1.0
+                            response: Theme.springResponseList
+                            dampingFraction: Theme.springDampingList
+                            reduceMotion: page.reducedMotion
+                        }
+
                         RowLayout {
                             anchors.fill: parent
                             anchors.leftMargin: 14
@@ -507,6 +636,7 @@ Item {
                                 size: 38
                                 initial: modelData.initial
                                 tone: modelData.tone
+                                scale: avatarSpring.value
                             }
 
                             Column {
@@ -524,13 +654,24 @@ Item {
                                     elide: Text.ElideRight
                                 }
 
-                                Text {
-                                    width: parent.width
-                                    text: "中签记录"
-                                    color: Theme.textSecondary
-                                    font.family: Theme.fontFamily
-                                    font.pixelSize: Theme.fontCaption
-                                    elide: Text.ElideRight
+                                Row {
+                                    spacing: 6
+
+                                    Text {
+                                        text: "#" + modelData.seq
+                                        color: Theme.goldText
+                                        font.family: Theme.fontFamily
+                                        font.pixelSize: 10
+                                        font.weight: Font.DemiBold
+                                        font.letterSpacing: 0.6
+                                    }
+
+                                    Text {
+                                        text: "中签记录"
+                                        color: Theme.textSecondary
+                                        font.family: Theme.fontFamily
+                                        font.pixelSize: Theme.fontCaption
+                                    }
                                 }
                             }
 
@@ -569,23 +710,131 @@ Item {
                 }
             }
 
-            // 空状态：时钟线稿 + 引导去抽一次
+            // 加载骨架：首次加载 / 清空后重新加载且当前无数据时显示
             Item {
-                id: emptyState
-                anchors.centerIn: parent
-                width: Math.min(420, listArea.width - 40)
-                height: emptyColumn.implicitHeight
-                visible: page.recordCount === 0
+                id: loadingState
+                anchors.top: parent.top
+                anchors.left: parent.left
+                anchors.right: parent.right
+                height: loadingColumn.implicitHeight
+                visible: page.loading && page.recordCount === 0
+
+                SequentialAnimation on opacity {
+                    running: loadingState.visible && !page.reducedMotion
+                    loops: Animation.Infinite
+                    NumberAnimation { from: 0.58; to: 1.0; duration: 640; easing.type: Easing.InOutSine }
+                    NumberAnimation { from: 1.0; to: 0.58; duration: 640; easing.type: Easing.InOutSine }
+                }
 
                 Column {
-                    id: emptyColumn
+                    id: loadingColumn
+                    width: parent.width
+                    spacing: 8
+
+                    Row {
+                        height: 24
+                        spacing: 8
+
+                        Rectangle {
+                            anchors.verticalCenter: parent.verticalCenter
+                            width: 6
+                            height: 6
+                            radius: 3
+                            color: Theme.primary
+                        }
+
+                        Text {
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: "正在读取历史记录…"
+                            color: Theme.textSecondary
+                            font.family: Theme.fontFamily
+                            font.pixelSize: Theme.fontCaption
+                            font.weight: Font.DemiBold
+                        }
+                    }
+
+                    Repeater {
+                        model: 4
+
+                        delegate: Rectangle {
+                            width: loadingColumn.width
+                            height: 66
+                            radius: Theme.radiusListCard
+                            color: Theme.surface
+                            border.width: 1
+                            border.color: Theme.hairline
+
+                            RowLayout {
+                                anchors.fill: parent
+                                anchors.leftMargin: 14
+                                anchors.rightMargin: 14
+                                spacing: 12
+
+                                Rectangle {
+                                    Layout.preferredWidth: 38
+                                    Layout.preferredHeight: 38
+                                    Layout.alignment: Qt.AlignVCenter
+                                    radius: 19
+                                    color: Theme.fill
+                                }
+
+                                Column {
+                                    Layout.fillWidth: true
+                                    Layout.alignment: Qt.AlignVCenter
+                                    spacing: 7
+
+                                    Rectangle {
+                                        width: Math.min(160, parent.width * 0.42)
+                                        height: 12
+                                        radius: 6
+                                        color: Theme.fill
+                                    }
+
+                                    Rectangle {
+                                        width: Math.min(120, parent.width * 0.32)
+                                        height: 10
+                                        radius: 5
+                                        color: Theme.withAlpha(Theme.fill, 0.72)
+                                    }
+                                }
+
+                                Rectangle {
+                                    Layout.preferredWidth: 58
+                                    Layout.preferredHeight: 20
+                                    Layout.alignment: Qt.AlignVCenter
+                                    radius: 10
+                                    color: Theme.fill
+                                }
+
+                                Rectangle {
+                                    Layout.preferredWidth: 118
+                                    Layout.preferredHeight: 10
+                                    Layout.alignment: Qt.AlignVCenter
+                                    radius: 5
+                                    color: Theme.fill
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 空状态：时钟线稿 + 引导去抽一次（玻璃浮卡）
+            GlassPanel {
+                id: emptyState
+                anchors.centerIn: parent
+                width: Math.min(430, listArea.width - 40)
+                padding: 26
+                visible: !page.loading && page.recordCount === 0
+
+                Column {
                     width: parent.width
                     spacing: 0
 
                     Canvas {
                         anchors.horizontalCenter: parent.horizontalCenter
-                        width: 124
-                        height: 124
+                        width: 104
+                        height: 104
                         onWidthChanged: requestPaint()
                         onHeightChanged: requestPaint()
                         Component.onCompleted: requestPaint()
@@ -596,19 +845,19 @@ Item {
 
                             var cx = width / 2
                             var cy = height / 2
-                            var radius = 42
+                            var radius = 36
                             var pi2 = Math.PI * 2
 
-                            var halo = ctx.createRadialGradient(cx, cy, 4, cx, cy, 62)
-                            halo.addColorStop(0, "rgba(231,189,121,0.20)")
-                            halo.addColorStop(0.62, "rgba(30,110,99,0.10)")
-                            halo.addColorStop(1, "rgba(30,110,99,0)")
+                            var halo = ctx.createRadialGradient(cx, cy, 4, cx, cy, 52)
+                            halo.addColorStop(0, "rgba(184,148,63,0.22)")
+                            halo.addColorStop(0.62, "rgba(45,125,110,0.10)")
+                            halo.addColorStop(1, "rgba(45,125,110,0)")
                             ctx.fillStyle = halo
                             ctx.beginPath()
-                            ctx.arc(cx, cy, 62, 0, pi2)
+                            ctx.arc(cx, cy, 52, 0, pi2)
                             ctx.fill()
 
-                            ctx.strokeStyle = "rgba(192,143,75,0.65)"
+                            ctx.strokeStyle = "rgba(184,148,63,0.72)"
                             ctx.lineWidth = 1.8
                             ctx.lineCap = "round"
                             ctx.beginPath()
@@ -617,10 +866,10 @@ Item {
 
                             for (var i = 0; i < 12; ++i) {
                                 var a = i * Math.PI / 6
-                                var inner = (i % 3 === 0) ? radius - 8 : radius - 4
+                                var inner = (i % 3 === 0) ? radius - 7 : radius - 4
                                 ctx.strokeStyle = (i % 3 === 0)
-                                                 ? "rgba(192,143,75,0.70)"
-                                                 : "rgba(192,143,75,0.30)"
+                                                 ? "rgba(184,148,63,0.78)"
+                                                 : "rgba(184,148,63,0.32)"
                                 ctx.lineWidth = (i % 3 === 0) ? 1.6 : 1
                                 ctx.beginPath()
                                 ctx.moveTo(cx + Math.cos(a) * inner,
@@ -635,19 +884,19 @@ Item {
                             ctx.lineCap = "round"
                             ctx.beginPath()
                             ctx.moveTo(cx, cy)
-                            ctx.lineTo(cx, cy - 22)
+                            ctx.lineTo(cx, cy - 19)
                             ctx.moveTo(cx, cy)
-                            ctx.lineTo(cx + 15, cy + 8)
+                            ctx.lineTo(cx + 13, cy + 7)
                             ctx.stroke()
 
                             ctx.beginPath()
-                            ctx.arc(cx, cy, 3.4, 0, pi2)
+                            ctx.arc(cx, cy, 3.2, 0, pi2)
                             ctx.fillStyle = String(Theme.cinnabar)
                             ctx.fill()
                         }
                     }
 
-                    Item { width: 1; height: 12 }
+                    Item { width: 1; height: 10 }
 
                     Text {
                         width: parent.width
@@ -685,7 +934,7 @@ Item {
     }
 
     // ─────────────────────────────────────────────────────────────
-    // 清空历史确认
+    // 清空历史确认（玻璃弹窗）
     // ─────────────────────────────────────────────────────────────
     Dialog {
         id: clearDialog
@@ -696,11 +945,40 @@ Item {
         width: 380
         padding: 0
 
-        background: Rectangle {
-            radius: Theme.radiusDialog
-            color: Theme.surface
-            border.width: 1
-            border.color: Theme.withAlpha(Theme.gold, 0.38)
+        enter: Transition {
+            NumberAnimation {
+                property: "opacity"
+                from: 0.0
+                to: 1.0
+                duration: Theme.durationNormal
+                easing.type: Easing.OutCubic
+            }
+            NumberAnimation {
+                property: "scale"
+                from: 0.94
+                to: 1.0
+                duration: Theme.durationNormal
+                easing.type: Easing.OutCubic
+            }
+        }
+
+        exit: Transition {
+            NumberAnimation {
+                property: "opacity"
+                from: 1.0
+                to: 0.0
+                duration: Theme.durationFast
+                easing.type: Easing.OutCubic
+            }
+        }
+
+        background: Item {
+            GlassPanel {
+                anchors.fill: parent
+                radius: Theme.radiusDialog
+                strong: true
+                shadowStrength: 1.35
+            }
         }
 
         contentItem: Column {
@@ -708,7 +986,7 @@ Item {
 
             Item {
                 width: parent.width
-                height: 20
+                height: 22
 
                 Rectangle {
                     anchors.centerIn: parent
@@ -721,13 +999,13 @@ Item {
 
             Item {
                 width: parent.width
-                height: 44
+                height: 46
 
                 Rectangle {
                     anchors.centerIn: parent
-                    width: 42
-                    height: 42
-                    radius: 21
+                    width: 44
+                    height: 44
+                    radius: 22
                     color: Theme.dangerSoft
                     border.width: 1
                     border.color: Theme.withAlpha(Theme.cinnabar, 0.25)
@@ -819,6 +1097,7 @@ Item {
         property int cellWidth: 76
         property string value: ""
         property string label: ""
+        property color valueColor: Theme.textPrimary
 
         width: cellWidth
         height: 46
@@ -828,7 +1107,7 @@ Item {
             width: parent.width
             horizontalAlignment: Text.AlignHCenter
             text: cell.value
-            color: Theme.onHero
+            color: cell.valueColor
             font.family: Theme.fontFamily
             font.pixelSize: cell.value.length > 6 ? 15 : 20
             font.weight: Font.Bold
@@ -840,10 +1119,17 @@ Item {
             width: parent.width
             horizontalAlignment: Text.AlignHCenter
             text: cell.label
-            color: Theme.onHeroMuted
+            color: Theme.textTertiary
             font.family: Theme.fontFamily
             font.pixelSize: Theme.fontMicro
         }
+    }
+
+    component StatDivider: Rectangle {
+        width: 1
+        height: 28
+        anchors.verticalCenter: parent ? parent.verticalCenter : undefined
+        color: Theme.divider
     }
 
     component InitialAvatar: Item {
@@ -896,14 +1182,15 @@ Item {
         property bool destructive: false
         signal clicked()
 
-        scale: mouse.pressed ? 0.96 : 1.0
-
-        Behavior on scale {
-            ScaleAnimator {
-                duration: Theme.durationFast
-                easing.type: Easing.OutCubic
-            }
+        SpringValue {
+            id: pressSpring
+            target: mouse.pressed ? 0.96 : 1.0
+            response: Theme.springResponseButton
+            dampingFraction: Theme.springDampingButton
+            reduceMotion: page.reducedMotion
         }
+
+        scale: pressSpring.value
 
         Rectangle {
             anchors.fill: parent

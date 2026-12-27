@@ -1,6 +1,6 @@
 #define MyAppName "撷签"
 #define MyAppFullName "撷签 XieQian"
-#define MyAppVersion "1.2.8"
+#define MyAppVersion "1.3.0"
 #define MyAppPublisher "XieQian"
 #define MyAppExeName "XieQian.exe"
 

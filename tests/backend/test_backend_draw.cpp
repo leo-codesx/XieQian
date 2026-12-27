@@ -16,6 +16,7 @@
 #include <QVariantList>
 #include <QVariantMap>
 
+#include <algorithm>
 #include <memory>
 
 #include "backend_bridge.h"
@@ -24,6 +25,11 @@ namespace {
 
 QCoreApplication &testApplication()
 {
+    // 同一进程内可能同时链接 tests/backend 与 tests/storage：复用已存在的 QCoreApplication，
+    // 避免创建第二个实例（QCoreApplication 只允许一个，析构时会崩溃）。
+    if (QCoreApplication *existing = QCoreApplication::instance()) {
+        return *existing;
+    }
     static int argc = 1;
     static char appName[] = "xieqian-tests";
     static char *argv[] = {appName, nullptr};
@@ -102,7 +108,32 @@ struct ScopedDataDir {
     }
 };
 
-void createLegacyV2Database(const QString &path)
+// 测试期间临时设置环境变量；析构恢复，避免 REQUIRE 失败后污染后续用例。
+struct ScopedEnvVar {
+    QByteArray name;
+    QByteArray previous;
+    bool hadPrevious = false;
+
+    ScopedEnvVar(const char *key, const QByteArray &value) : name(key)
+    {
+        if (qEnvironmentVariableIsSet(key)) {
+            previous = qgetenv(key);
+            hadPrevious = true;
+        }
+        qputenv(key, value);
+    }
+
+    ~ScopedEnvVar()
+    {
+        if (hadPrevious) {
+            qputenv(name.constData(), previous);
+        } else {
+            qunsetenv(name.constData());
+        }
+    }
+};
+
+void createLegacyV2Database(const QString &path, int userVersion = 2)
 {
     const QString connection = QStringLiteral("xq_legacy_setup");
     {
@@ -143,10 +174,73 @@ void createLegacyV2Database(const QString &path)
             "('custom_wheels','[{\"name\":\"旧转盘\",\"options\":[\"甲\",\"乙\"]}]'),"
             "('ai_api_key','should-not-survive'),('ai_base_url','https://example.invalid'),"
             "('dynamic_weights','1')")));
-        REQUIRE(query.exec(QStringLiteral("PRAGMA user_version = 2")));
+        REQUIRE(query.exec(QStringLiteral("PRAGMA user_version = %1").arg(userVersion)));
         database.close();
     }
     QSqlDatabase::removeDatabase(connection);
+}
+
+// v1.2.8 的 schema 3：已有整数权重与完整审计列，但还没有 genshin_pity / genshin_history。
+void createLegacyV3Database(const QString &path)
+{
+    const QString connection = QStringLiteral("xq_legacy_v3_setup");
+    {
+        QSqlDatabase database = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connection);
+        database.setDatabaseName(path);
+        REQUIRE(database.open());
+        QSqlQuery query(database);
+        REQUIRE(query.exec(QStringLiteral(
+            "CREATE TABLE roster ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT,"
+            "name TEXT NOT NULL,"
+            "student_id TEXT NOT NULL DEFAULT '',"
+            "group_name TEXT NOT NULL DEFAULT '',"
+            "enabled INTEGER NOT NULL DEFAULT 1,"
+            "weight_milli INTEGER NOT NULL DEFAULT 1000,"
+            "position INTEGER NOT NULL DEFAULT 0)")));
+        REQUIRE(query.exec(QStringLiteral(
+            "CREATE TABLE history ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT,"
+            "name TEXT NOT NULL,"
+            "created_at TEXT NOT NULL,"
+            "draw_batch TEXT NOT NULL DEFAULT '',"
+            "pick_index INTEGER NOT NULL DEFAULT 0,"
+            "strategy INTEGER NOT NULL DEFAULT 0,"
+            "random_value INTEGER NOT NULL DEFAULT 0,"
+            "total_weight INTEGER NOT NULL DEFAULT 0,"
+            "picked_weight INTEGER NOT NULL DEFAULT 0,"
+            "weight_snapshot TEXT NOT NULL DEFAULT '',"
+            "pool_size INTEGER NOT NULL DEFAULT 0,"
+            "pool_digest TEXT NOT NULL DEFAULT '',"
+            "fallback INTEGER NOT NULL DEFAULT 0)")));
+        REQUIRE(query.exec(QStringLiteral(
+            "CREATE TABLE round_state (participant_key TEXT PRIMARY KEY)")));
+        REQUIRE(query.exec(QStringLiteral(
+            "INSERT INTO roster(name, student_id, group_name, enabled, weight_milli, position) "
+            "VALUES('旧甲', 'T301', '一班', 1, 1500, 0)")));
+        REQUIRE(query.exec(QStringLiteral(
+            "INSERT INTO roster(name, student_id, group_name, enabled, weight_milli, position) "
+            "VALUES('旧乙', 'T302', '二班', 1, 2000, 1)")));
+        REQUIRE(query.exec(QStringLiteral(
+            "INSERT INTO history(name, created_at, draw_batch, pick_index, strategy, random_value, "
+            "total_weight, picked_weight, pool_size) "
+            "VALUES('旧甲', '2026-02-01 09:00:00', 'legacy-batch', 0, 2, 1500, 3500, 1500, 2)")));
+        REQUIRE(query.exec(QStringLiteral(
+            "INSERT INTO round_state(participant_key) VALUES('T301')")));
+        REQUIRE(query.exec(QStringLiteral("PRAGMA user_version = 3")));
+        database.close();
+    }
+    QSqlDatabase::removeDatabase(connection);
+}
+
+// v1.2.8 的 config.json 只有旧键；用于验证旧配置读入后祈愿设置使用默认值。
+QJsonObject readConfigFile(const QString &path)
+{
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly)) {
+        return {};
+    }
+    return QJsonDocument::fromJson(file.readAll()).object();
 }
 
 }  // namespace
@@ -161,7 +255,7 @@ TEST_CASE("Backend draw commits history, audit and round state atomically", "[ba
     BackendBridge bridge;
     pumpEvents();
     REQUIRE(bridge.storageReady());
-    REQUIRE(bridge.schemaVersion() == 3);
+    REQUIRE(bridge.schemaVersion() == 4);
     REQUIRE(QFile::exists(dir.filePath(QStringLiteral("config.json"))));
 
     const QStringList ids = addFour(bridge);
@@ -388,7 +482,7 @@ TEST_CASE("JSON backup restores settings, custom wheels and audit history", "[ba
         const QJsonDocument document = QJsonDocument::fromJson(file.readAll());
         REQUIRE(document.isObject());
         const QJsonObject root = document.object();
-        REQUIRE(root.value(QStringLiteral("schemaVersion")).toInt() == 3);
+        REQUIRE(root.value(QStringLiteral("schemaVersion")).toInt() == 4);
         REQUIRE_FALSE(root.contains(QStringLiteral("aiConfig")));
         REQUIRE_FALSE(root.contains(QStringLiteral("dynamicWeights")));
         REQUIRE(root.value(QStringLiteral("history")).toArray().size() == 1);
@@ -434,7 +528,7 @@ TEST_CASE("Legacy schema 2 database migrates weights and config without AI keys"
     BackendBridge bridge;
     pumpEvents();
     REQUIRE(bridge.storageReady());
-    REQUIRE(bridge.schemaVersion() == 3);
+    REQUIRE(bridge.schemaVersion() == 4);
     REQUIRE(bridge.rosterCount() == 2);
 
     const QVariantMap first = participantById(bridge, QStringLiteral("L001"));
@@ -483,6 +577,24 @@ TEST_CASE("Legacy schema 2 database migrates weights and config without AI keys"
     REQUIRE(config.value(QStringLiteral("drawStrategy")).toInt() == 2);
     REQUIRE(config.value(QStringLiteral("drawCount")).toInt() == 3);
 
+    // 旧配置没有祈愿键 → 新设置取默认值并随 config.json 落盘；旧库迁移后祈愿状态为默认空。
+    REQUIRE(bridge.genshinModeEnabled());
+    REQUIRE(bridge.capturingRadianceEnabled());
+    REQUIRE_FALSE(bridge.genshinDemoRadiance());
+    REQUIRE(bridge.genshinQuality() == 0);
+    REQUIRE_FALSE(bridge.genshinFullTenPull());
+    REQUIRE(config.value(QStringLiteral("genshinModeEnabled")).toBool(false) == true);
+    REQUIRE(config.value(QStringLiteral("capturingRadianceEnabled")).toBool(false) == true);
+    REQUIRE(config.value(QStringLiteral("genshinDemoRadiance")).toBool(true) == false);
+    REQUIRE(config.value(QStringLiteral("genshinQuality")).toInt(-1) == 0);
+    REQUIRE(config.value(QStringLiteral("genshinFullTenPull")).toBool(true) == false);
+    REQUIRE(bridge.pity5() == 0);
+    REQUIRE(bridge.pity4() == 0);
+    REQUIRE_FALSE(bridge.guaranteedUP());
+    REQUIRE(bridge.radianceCounter() == 0);
+    REQUIRE(bridge.genshinPulls() == 0);
+    REQUIRE(bridge.genshinHistory().isEmpty());
+
     // 迁移后的库仍能正常抽奖并写入审计。
     REQUIRE_FALSE(bridge.drawWinner().isEmpty());
     REQUIRE(bridge.getHistory().size() == 2);
@@ -493,4 +605,449 @@ TEST_CASE("Legacy schema 2 database migrates weights and config without AI keys"
     REQUIRE(audit.value(0).toInt() == 2);
     REQUIRE(audit.value(1).toInt() == 1);
     REQUIRE(audit.value(2).toString().size() == 64);
+}
+
+TEST_CASE("Legacy schema 1 database migrates to v4 and adds genshin tables", "[backend][migration][genshin]")
+{
+    (void)testApplication();
+    QTemporaryDir dir;
+    REQUIRE(dir.isValid());
+    createLegacyV2Database(dataPath(dir), 1);
+    ScopedDataDir scope(dir);
+
+    BackendBridge bridge;
+    pumpEvents();
+    REQUIRE(bridge.storageReady());
+    REQUIRE(bridge.schemaVersion() == 4);
+    REQUIRE(bridge.rosterCount() == 2);
+    REQUIRE(participantById(bridge, QStringLiteral("L001")).value(QStringLiteral("weight")).toDouble()
+            == 2.5);
+    REQUIRE(bridge.getHistory().size() == 1);
+    REQUIRE_FALSE(bridge.soundEnabled());
+    REQUIRE(bridge.drawStrategy() == 2);
+    REQUIRE(bridge.drawCount() == 3);
+
+    // 旧库补建祈愿表；默认状态干净，旧数据不被祈愿污染。
+    REQUIRE(bridge.genshinPulls() == 0);
+    REQUIRE(bridge.genshinHistory().isEmpty());
+    REQUIRE(bridge.genshinModeEnabled());
+    const QVariantList items = bridge.pullGenshinTen();
+    REQUIRE(items.size() == 10);
+    REQUIRE(bridge.genshinPulls() == 10);
+    REQUIRE(bridge.genshinHistory().size() == 10);
+
+    QSqlDatabase database = QSqlDatabase::database(QStringLiteral("xieqian_state"));
+    QSqlQuery genshin(database);
+    REQUIRE(genshin.exec(QStringLiteral("SELECT COUNT(*) FROM genshin_history")));
+    REQUIRE(genshin.next());
+    REQUIRE(genshin.value(0).toInt() == 10);
+    QSqlQuery wheel(database);
+    REQUIRE(wheel.exec(QStringLiteral("SELECT COUNT(*) FROM history")));
+    REQUIRE(wheel.next());
+    REQUIRE(wheel.value(0).toInt() == 1);
+}
+
+TEST_CASE("Legacy schema 3 database migrates in place to v4 with genshin tables", "[backend][migration][genshin]")
+{
+    (void)testApplication();
+    QTemporaryDir dir;
+    REQUIRE(dir.isValid());
+    createLegacyV3Database(dataPath(dir));
+    ScopedDataDir scope(dir);
+
+    BackendBridge bridge;
+    pumpEvents();
+    REQUIRE(bridge.storageReady());
+    REQUIRE(bridge.schemaVersion() == 4);
+
+    // 旧数据完整保留（名单权重、历史审计、防连抽状态）。
+    REQUIRE(bridge.rosterCount() == 2);
+    REQUIRE(bridge.getHistory().size() == 1);
+    const QVariantMap legacy = participantById(bridge, QStringLiteral("T301"));
+    REQUIRE(legacy.value(QStringLiteral("name")).toString() == QStringLiteral("旧甲"));
+    REQUIRE(legacy.value(QStringLiteral("weight")).toDouble() == 1.5);
+    REQUIRE(legacy.value(QStringLiteral("isDrawn")).toBool());
+    REQUIRE_FALSE(participantById(bridge, QStringLiteral("T302"))
+                      .value(QStringLiteral("isDrawn"))
+                      .toBool());
+
+    // 新表已建立，祈愿状态默认干净。
+    QSqlDatabase database = QSqlDatabase::database(QStringLiteral("xieqian_state"));
+    REQUIRE(database.isOpen());
+    {
+        QSqlQuery tables(database);
+        REQUIRE(tables.exec(QStringLiteral(
+            "SELECT name FROM sqlite_master WHERE type = 'table' "
+            "AND name IN ('genshin_pity', 'genshin_history') ORDER BY name")));
+        REQUIRE(tables.next());
+        REQUIRE(tables.value(0).toString() == QStringLiteral("genshin_history"));
+        REQUIRE(tables.next());
+        REQUIRE(tables.value(0).toString() == QStringLiteral("genshin_pity"));
+        REQUIRE_FALSE(tables.next());
+    }
+    REQUIRE(bridge.pity5() == 0);
+    REQUIRE(bridge.pity4() == 0);
+    REQUIRE_FALSE(bridge.guaranteedUP());
+    REQUIRE(bridge.radianceCounter() == 0);
+    REQUIRE(bridge.genshinPulls() == 0);
+    REQUIRE(bridge.genshinHistory().isEmpty());
+    {
+        QSqlQuery count(database);
+        REQUIRE(count.exec(QStringLiteral("SELECT COUNT(*) FROM genshin_history")));
+        REQUIRE(count.next());
+        REQUIRE(count.value(0).toInt() == 0);
+    }
+
+    // 迁移后立即可祈愿并落库，且不污染转盘 history 表。
+    const QVariantList items = bridge.pullGenshinSingle();
+    REQUIRE(items.size() == 1);
+    REQUIRE(bridge.genshinPulls() == 1);
+    REQUIRE(bridge.genshinHistory().size() == 1);
+    {
+        QSqlQuery wheel(database);
+        REQUIRE(wheel.exec(QStringLiteral("SELECT COUNT(*) FROM history")));
+        REQUIRE(wheel.next());
+        REQUIRE(wheel.value(0).toInt() == 1);
+        QSqlQuery genshin(database);
+        REQUIRE(genshin.exec(QStringLiteral("SELECT COUNT(*) FROM genshin_history")));
+        REQUIRE(genshin.next());
+        REQUIRE(genshin.value(0).toInt() == 1);
+        QSqlQuery pity(database);
+        REQUIRE(pity.exec(QStringLiteral("SELECT total_pulls FROM genshin_pity WHERE id = 1")));
+        REQUIRE(pity.next());
+        REQUIRE(pity.value(0).toInt() == 1);
+    }
+
+    // 旧防连抽状态在迁移后仍生效：再抽只能抽到未中签的 T302。
+    bridge.updateDrawSettings(1, 1);
+    REQUIRE(bridge.drawWinner() == QStringLiteral("旧乙"));
+    QSqlQuery round(database);
+    REQUIRE(round.exec(QStringLiteral("SELECT COUNT(*) FROM round_state")));
+    REQUIRE(round.next());
+    REQUIRE(round.value(0).toInt() == 2);
+}
+
+TEST_CASE("WAL stays below 8MB across 500 draws and history queries remain healthy", "[backend][wal][maintenance]")
+{
+    (void)testApplication();
+    QTemporaryDir dir;
+    REQUIRE(dir.isValid());
+    ScopedDataDir scope(dir);
+
+    BackendBridge bridge;
+    pumpEvents();
+    REQUIRE(bridge.storageReady());
+    addFour(bridge);
+
+    // 持续写 500 次抽奖事务；每 10 抽让事件循环处理一次排队的 checkpoint。
+    constexpr int kTotalDraws = 500;
+    qint64 maxWalDuringRun = 0;
+    for (int i = 0; i < kTotalDraws; ++i) {
+        REQUIRE_FALSE(bridge.drawWinner().isEmpty());
+        if ((i + 1) % 10 == 0) {
+            pumpEvents(2);
+        }
+        maxWalDuringRun = std::max(maxWalDuringRun, bridge.walSizeBytes());
+    }
+    REQUIRE(maxWalDuringRun < 8LL * 1024 * 1024);
+    REQUIRE(bridge.walSizeBytes() < 8LL * 1024 * 1024);
+
+    // 历史查询正常：内存与数据库都是 500 条，仍可读取明细。
+    REQUIRE(bridge.getHistory().size() == kTotalDraws);
+    QSqlDatabase database = QSqlDatabase::database(QStringLiteral("xieqian_state"));
+    REQUIRE(database.isOpen());
+    {
+        QSqlQuery count(database);
+        REQUIRE(count.exec(QStringLiteral("SELECT COUNT(*) FROM history")));
+        REQUIRE(count.next());
+        REQUIRE(count.value(0).toInt() == kTotalDraws);
+    }
+    {
+        QSqlQuery latest(database);
+        REQUIRE(latest.exec(QStringLiteral(
+            "SELECT name, pool_size, pool_digest FROM history ORDER BY id DESC LIMIT 1")));
+        REQUIRE(latest.next());
+        REQUIRE_FALSE(latest.value(0).toString().isEmpty());
+        REQUIRE(latest.value(1).toInt() == 4);
+        REQUIRE(latest.value(2).toString().size() == 64);
+    }
+
+    // 主动维护可执行且 WAL 受控；祈愿表未被抽奖写入。
+    REQUIRE(bridge.runStorageMaintenance());
+    REQUIRE(bridge.walSizeBytes() < 8LL * 1024 * 1024);
+    {
+        QSqlQuery genshin(database);
+        REQUIRE(genshin.exec(QStringLiteral("SELECT COUNT(*) FROM genshin_history")));
+        REQUIRE(genshin.next());
+        REQUIRE(genshin.value(0).toInt() == 0);
+    }
+}
+
+TEST_CASE("Storage maintenance escalates to FULL and TRUNCATE when WAL exceeds 8MB", "[backend][wal][maintenance]")
+{
+    (void)testApplication();
+    QTemporaryDir dir;
+    REQUIRE(dir.isValid());
+    ScopedDataDir scope(dir);
+
+    BackendBridge bridge;
+    pumpEvents();
+    REQUIRE(bridge.storageReady());
+    addFour(bridge);
+    REQUIRE_FALSE(bridge.drawWinner().isEmpty());
+
+    QSqlDatabase database = QSqlDatabase::database(QStringLiteral("xieqian_state"));
+    REQUIRE(database.isOpen());
+    // 直接写一条 9MB 审计快照，把 WAL 推过 8MB 阈值（configureConnection 已关闭自动 checkpoint）。
+    const QString bigSnapshot(9 * 1024 * 1024, QLatin1Char('x'));
+    {
+        QSqlQuery insert(database);
+        REQUIRE(insert.prepare(QStringLiteral(
+            "INSERT INTO history(name, created_at, weight_snapshot) VALUES(?, ?, ?)")));
+        insert.bindValue(0, QStringLiteral("超大快照"));
+        insert.bindValue(1, QStringLiteral("2026-03-01 00:00:00"));
+        insert.bindValue(2, bigSnapshot);
+        REQUIRE(insert.exec());
+    }
+    const qint64 walBefore = bridge.walSizeBytes();
+    REQUIRE(walBefore > 8LL * 1024 * 1024);
+
+    // 超过 8MB：先 FULL；FULL 不截断文件，仍超阈值 → TRUNCATE 回收。
+    REQUIRE(bridge.runStorageMaintenance());
+    const qint64 walAfter = bridge.walSizeBytes();
+    REQUIRE(walAfter < 8LL * 1024 * 1024);
+    REQUIRE(walAfter < walBefore);
+
+    // 数据完整，仍可查询与继续抽奖。
+    {
+        QSqlQuery count(database);
+        REQUIRE(count.exec(QStringLiteral("SELECT COUNT(*) FROM history")));
+        REQUIRE(count.next());
+        REQUIRE(count.value(0).toInt() == 2);
+        QSqlQuery big(database);
+        REQUIRE(big.exec(QStringLiteral(
+            "SELECT LENGTH(weight_snapshot) FROM history WHERE name = '超大快照'")));
+        REQUIRE(big.next());
+        REQUIRE(big.value(0).toLongLong() == 9LL * 1024 * 1024);
+    }
+    REQUIRE_FALSE(bridge.drawWinner().isEmpty());
+    REQUIRE(bridge.getHistory().size() == 2);
+}
+
+TEST_CASE("Wheel spin freezes debounced saves and checkpoint until release", "[backend][freeze][wal]")
+{
+    (void)testApplication();
+    QTemporaryDir dir;
+    REQUIRE(dir.isValid());
+    ScopedDataDir scope(dir);
+
+    BackendBridge bridge;
+    pumpEvents();
+    REQUIRE(bridge.storageReady());
+    const QString configPath = dir.filePath(QStringLiteral("config.json"));
+    REQUIRE(readConfigFile(configPath).value(QStringLiteral("soundEnabled")).toBool(true));
+    REQUIRE(readConfigFile(configPath).value(QStringLiteral("drawCount")).toInt(1) == 1);
+
+    // 动画期间：设置改动只进内存，不落 config.json；checkpoint 被拒绝并挂起。
+    bridge.setWheelSpinning(true);
+    bridge.setSoundEnabled(false);
+    bridge.updateDrawSettings(3, 1);
+    bridge.setGenshinQuality(2);
+    pumpEvents(350);
+    {
+        const QJsonObject frozen = readConfigFile(configPath);
+        REQUIRE(frozen.value(QStringLiteral("soundEnabled")).toBool(true) == true);
+        REQUIRE(frozen.value(QStringLiteral("drawCount")).toInt(1) == 1);
+        REQUIRE(frozen.value(QStringLiteral("genshinQuality")).toInt(0) == 0);
+    }
+    REQUIRE_FALSE(bridge.runStorageMaintenance());
+
+    // 释放后立即补做落盘（无需等待 debounce）；引擎仍可正常维护。
+    bridge.setWheelSpinning(false);
+    {
+        const QJsonObject released = readConfigFile(configPath);
+        REQUIRE(released.value(QStringLiteral("soundEnabled")).toBool(true) == false);
+        REQUIRE(released.value(QStringLiteral("drawCount")).toInt(0) == 3);
+        REQUIRE(released.value(QStringLiteral("genshinQuality")).toInt(0) == 2);
+    }
+    REQUIRE(bridge.runStorageMaintenance());
+}
+
+TEST_CASE("requestHistory delivers history through historyReady asynchronously", "[backend][history][async]")
+{
+    (void)testApplication();
+    QTemporaryDir dir;
+    REQUIRE(dir.isValid());
+    ScopedDataDir scope(dir);
+
+    BackendBridge bridge;
+    pumpEvents();
+    REQUIRE(bridge.storageReady());
+    addFour(bridge);
+    for (int i = 0; i < 3; ++i) {
+        REQUIRE_FALSE(bridge.drawWinner().isEmpty());
+    }
+
+    struct Reply {
+        bool received = false;
+        QString requestId;
+        QVariantList history;
+    } reply;
+
+    QEventLoop loop;
+    QTimer timeout;
+    timeout.setSingleShot(true);
+    QObject::connect(&timeout, &QTimer::timeout, &loop, &QEventLoop::quit);
+    QObject::connect(&bridge, &BackendBridge::historyReady, &loop,
+                     [&reply, &loop](const QString &requestId, const QVariantList &history) {
+                         reply.received = true;
+                         reply.requestId = requestId;
+                         reply.history = history;
+                         loop.quit();
+                     });
+    timeout.start(5000);
+    bridge.requestHistory(QStringLiteral("req-async-1"));
+    // 异步：调用返回时事件循环尚未运行，信号不应已同步触发。
+    REQUIRE_FALSE(reply.received);
+    loop.exec();
+    timeout.stop();
+
+    REQUIRE(reply.received);
+    REQUIRE(reply.requestId == QStringLiteral("req-async-1"));
+    const QVariantList expected = bridge.getHistory();
+    REQUIRE(expected.size() == 3);
+    REQUIRE(reply.history.size() == expected.size());
+    for (int i = 0; i < expected.size(); ++i) {
+        REQUIRE(reply.history.at(i).toMap().value(QStringLiteral("name")).toString()
+                == expected.at(i).toMap().value(QStringLiteral("name")).toString());
+        REQUIRE(reply.history.at(i).toMap().value(QStringLiteral("time")).toString()
+                == expected.at(i).toMap().value(QStringLiteral("time")).toString());
+    }
+}
+
+TEST_CASE("processMemoryMb reports process RSS on supported platforms", "[backend][memory]")
+{
+    (void)testApplication();
+    QTemporaryDir dir;
+    REQUIRE(dir.isValid());
+    ScopedDataDir scope(dir);
+
+    BackendBridge bridge;
+    pumpEvents();
+#if defined(Q_OS_LINUX) || defined(Q_OS_ANDROID) || defined(Q_OS_WIN)
+    REQUIRE(bridge.processMemoryMb() > 0);
+#else
+    // macOS 等未实现平台返回 0，不启用阈值告警。
+    REQUIRE(bridge.processMemoryMb() >= 0);
+#endif
+}
+
+TEST_CASE("Slow startup health check never writes empty state before first load",
+          "[backend][startup][regression]")
+{
+    (void)testApplication();
+    QTemporaryDir dir;
+    REQUIRE(dir.isValid());
+    ScopedDataDir scope(dir);
+    const QString configPath = dir.filePath(QStringLiteral("config.json"));
+
+    // 先造一份真实数据：4 人名单、关闭声音、3 人抽、祈愿 1 抽；首启标记保持 false（模拟新用户欢迎）。
+    {
+        BackendBridge seed;
+        pumpEvents();
+        REQUIRE(seed.storageReady());
+        REQUIRE(addFour(seed).size() == 4);
+        seed.setSoundEnabled(false);
+        seed.updateDrawSettings(3, 2);
+        REQUIRE(seed.pullGenshinSingle().size() == 1);
+    }
+    REQUIRE_FALSE(readConfigFile(configPath).value(QStringLiteral("firstRunSeen")).toBool(true));
+    REQUIRE_FALSE(readConfigFile(configPath).value(QStringLiteral("soundEnabled")).toBool(true));
+
+    // 让 quick_check 超过主线程 80ms 等待窗口，复现慢盘/大库启动。
+    ScopedEnvVar slowHealth("XIEQIAN_TEST_HEALTH_DELAY_MS", "500");
+    {
+        BackendBridge bridge;
+        // 超时窗口已过但真实状态尚未加载：不对外宣称就绪；config 已预读，欢迎判断正确。
+        REQUIRE_FALSE(bridge.storageReady());
+        REQUIRE(bridge.isFirstRun());
+        REQUIRE_FALSE(bridge.soundEnabled());
+        REQUIRE(bridge.drawCount() == 3);
+
+        // 加载窗口内：欢迎弹窗触发 markFirstRunSeen()，改一项设置，并尝试抽奖/祈愿。
+        // 这些动作都不能以空内存覆盖数据库；抽奖/祈愿应被明确拒绝而不是返回“内存结果”。
+        bridge.markFirstRunSeen();
+        bridge.setMotionEnabled(false);
+        REQUIRE(bridge.drawWinner().isEmpty());
+        REQUIRE(bridge.drawMultipleWinners().isEmpty());
+        REQUIRE(bridge.pullGenshinSingle().isEmpty());
+        REQUIRE(bridge.pullGenshinTen().isEmpty());
+        REQUIRE(bridge.getHistory().isEmpty());
+
+        pumpEvents(900);
+        REQUIRE(bridge.storageReady());
+        REQUIRE_FALSE(bridge.isFirstRun());
+        REQUIRE(bridge.rosterCount() == 4);
+        REQUIRE(bridge.genshinPulls() == 1);
+        REQUIRE(bridge.genshinHistory().size() == 1);
+        REQUIRE_FALSE(bridge.soundEnabled());
+        REQUIRE(bridge.drawCount() == 3);
+        REQUIRE_FALSE(bridge.motionEnabled());
+
+        // 加载前的欢迎标记 / 设置改动在加载完成后补写；真实名单与祈愿保底仍在库中。
+        pumpEvents(400);
+        const QJsonObject config = readConfigFile(configPath);
+        REQUIRE(config.value(QStringLiteral("firstRunSeen")).toBool(false));
+        REQUIRE_FALSE(config.value(QStringLiteral("soundEnabled")).toBool(true));
+        REQUIRE_FALSE(config.value(QStringLiteral("motionEnabled")).toBool(true));
+        REQUIRE(config.value(QStringLiteral("drawCount")).toInt(1) == 3);
+
+        QSqlDatabase database = QSqlDatabase::database(QStringLiteral("xieqian_state"));
+        REQUIRE(database.isOpen());
+        {
+            QSqlQuery query(database);
+            REQUIRE(query.exec(QStringLiteral("SELECT COUNT(*) FROM roster")));
+            REQUIRE(query.next());
+            REQUIRE(query.value(0).toInt() == 4);
+        }
+        {
+            QSqlQuery query(database);
+            REQUIRE(query.exec(QStringLiteral(
+                "SELECT total_pulls FROM genshin_pity WHERE id = 1")));
+            REQUIRE(query.next());
+            REQUIRE(query.value(0).toInt() == 1);
+        }
+    }
+}
+
+TEST_CASE("v4 database without required tables is not reported as ready storage",
+          "[backend][startup][schema]")
+{
+    (void)testApplication();
+    QTemporaryDir dir;
+    REQUIRE(dir.isValid());
+    ScopedDataDir scope(dir);
+    const QString dbPath = dir.filePath(QStringLiteral("data.db"));
+
+    // 只有 user_version=4、没有任何表的异常库：ensureSchema 不能当作已完成迁移。
+    {
+        const QString connection = QStringLiteral("xq_empty_v4_setup");
+        {
+            QSqlDatabase database = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connection);
+            database.setDatabaseName(dbPath);
+            REQUIRE(database.open());
+            QSqlQuery query(database);
+            REQUIRE(query.exec(QStringLiteral("PRAGMA user_version = 4")));
+            database.close();
+        }
+        QSqlDatabase::removeDatabase(connection);
+    }
+
+    BackendBridge bridge;
+    pumpEvents();
+    REQUIRE_FALSE(bridge.storageReady());
+    REQUIRE_FALSE(bridge.storageError().isEmpty());
+    REQUIRE(bridge.rosterCount() == 0);
+    REQUIRE(bridge.drawWinner().isEmpty());
+    REQUIRE(bridge.pullGenshinSingle().isEmpty());
 }

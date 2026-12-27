@@ -13,6 +13,11 @@ namespace {
 // QJSEngine 要求先有 QCoreApplication；Catch2 的 main 不创建它
 QCoreApplication &testApplication()
 {
+    // 同一进程内同时链接其他 Qt 测试时复用已有实例；
+    // QCoreApplication 只允许一个，重复构造会在进程退出析构阶段崩溃。
+    if (QCoreApplication *existing = QCoreApplication::instance()) {
+        return *existing;
+    }
     static int argc = 1;
     static char appName[] = "xieqian-tests";
     static char *argv[] = {appName, nullptr};

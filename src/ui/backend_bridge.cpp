@@ -31,11 +31,23 @@
 #include <QSqlQuery>
 #include <QStandardPaths>
 #include <QTemporaryFile>
+#include <QThread>
 #include <QTimer>
 #include <QUuid>
 #include <QVariantMap>
 
 #include <QtConcurrent/QtConcurrentRun>
+
+#if defined(Q_OS_WIN)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <psapi.h>
+#endif
+#if defined(Q_OS_LINUX) || defined(Q_OS_ANDROID)
+#include <unistd.h>
+#endif
 
 #include "storage_support.h"
 #include "text_decoder.h"
@@ -46,13 +58,28 @@ namespace {
 constexpr int kMinDrawCount = 1;
 constexpr int kMaxDrawCount = 10;
 constexpr int kSaveDebounceMs = 220;
-constexpr int kSchemaVersion = 3;
+constexpr int kSchemaVersion = 4;
 constexpr auto kConnectionName = "xieqian_state";
 
 // 历史只保留最近 N 条，避免 data.db 无界增长；单次抽奖/导入后按批裁剪。
 constexpr int kHistoryRetentionLimit = 10000;
+// 祈愿记录：DB 与内存保留最近 1000 条；genshinHistory() 只返回最近 100 条（倒序）。
+constexpr int kGenshinHistoryRetentionLimit = 1000;
+constexpr int kGenshinRecentHistoryLimit = 100;
 // 权重快照超过该规模只记录摘要，避免单条历史膨胀到 MB 级（方案允许）。
 constexpr int kFullSnapshotLimit = 1000;
+
+// ── 流畅性（V1.3.0）──
+// WAL 主动治理：每 50 次写事务排队一次；WAL > 8MB 先 FULL，仍超阈值再 TRUNCATE；否则 PASSIVE。
+constexpr int kCheckpointEveryWrites = 50;
+constexpr qint64 kWalCheckpointThresholdBytes = 8LL * 1024LL * 1024LL;
+constexpr int kMaintenanceIntervalMs = 5000;
+// 轻量 RSS 监控：15s 轮询，超过 300MB 发 memoryPressure（跨阈值去重，回落到 280MB 以下重新武装）。
+constexpr int kMemoryPollIntervalMs = 15000;
+constexpr int kMemoryPressureThresholdMb = 300;
+constexpr int kMemoryPressureRearmMb = 280;
+// 启动 quick_check 主线程最多等待时长；超时后乐观放行，结果回来再走 finishHealthCheck。
+constexpr int kHealthCheckWaitMs = 80;
 
 // ── 历史审计列（v1.2.8 / schema 3）──
 constexpr auto kHistorySelect =
@@ -85,11 +112,6 @@ bool hasStateArrays(const QJsonObject &root)
 {
     return root.value(QStringLiteral("roster")).isArray() &&
            root.value(QStringLiteral("history")).isArray();
-}
-
-QString boolText(bool value)
-{
-    return value ? QStringLiteral("1") : QStringLiteral("0");
 }
 
 QString configText(const QHash<QString, QString> &config, const char *key, const QString &fallback)
@@ -171,16 +193,72 @@ QString normalizedTimestamp()
     return QDateTime::currentDateTime().toString(QStringLiteral("yyyy-MM-dd HH:mm:ss"));
 }
 
+// 事务活动标记：写事务期间置位，供 runStorageMaintenance 兜底拒绝在事务中 checkpoint。
+// 本类所有写事务都在主线程同步完成，正常情况下维护任务只会从事件循环进入。
+struct TransactionFlag {
+    bool &flag;
+
+    explicit TransactionFlag(bool &target) : flag(target) { flag = true; }
+    ~TransactionFlag() { flag = false; }
+    TransactionFlag(const TransactionFlag &) = delete;
+    TransactionFlag &operator=(const TransactionFlag &) = delete;
+};
+
+// 轻量进程常驻内存（RSS，MB）：Linux 读 /proc/self/statm 的 resident 页数；
+// Windows 用 GetProcessMemoryInfo 的 WorkingSetSize（CMake 需链接 psapi）；
+// 其它平台返回 0，不启用内存阈值告警。任何失败都返回 0，不抛异常、不阻塞。
+int readProcessRssMb()
+{
+#if defined(Q_OS_LINUX) || defined(Q_OS_ANDROID)
+    QFile file(QStringLiteral("/proc/self/statm"));
+    if (!file.open(QIODevice::ReadOnly)) {
+        return 0;
+    }
+    const QByteArray line = file.readLine(256);
+    file.close();
+    // statm 字段：size resident shared text lib data dt（单位：页）。
+    const QList<QByteArray> fields = line.simplified().split(' ');
+    if (fields.size() < 2) {
+        return 0;
+    }
+    bool ok = false;
+    const qint64 residentPages = fields.at(1).toLongLong(&ok);
+    if (!ok || residentPages <= 0) {
+        return 0;
+    }
+    const long pageSize = ::sysconf(_SC_PAGESIZE);
+    if (pageSize <= 0) {
+        return 0;
+    }
+    const qint64 bytes = residentPages * static_cast<qint64>(pageSize);
+    return static_cast<int>(bytes / (1024LL * 1024LL));
+#elif defined(Q_OS_WIN)
+    PROCESS_MEMORY_COUNTERS counters{};
+    if (!::GetProcessMemoryInfo(::GetCurrentProcess(), &counters, sizeof(counters))) {
+        return 0;
+    }
+    return static_cast<int>(counters.WorkingSetSize / (1024ULL * 1024ULL));
+#else
+    return 0;
+#endif
+}
+
 }  // namespace
 
 BackendBridge::BackendBridge(QObject *parent)
     : QObject(parent),
       roster_(std::make_shared<xieqian::core::Roster>()),
-      drawEngine_(std::make_unique<xieqian::core::DrawEngine>(std::make_unique<QtRandomSource>()))
+      drawEngine_(std::make_unique<xieqian::core::DrawEngine>(std::make_unique<QtRandomSource>())),
+      genshinGacha_(std::make_unique<xieqian::core::GenshinGachaStrategy>()),
+      genshinRandom_(std::make_unique<QtRandomSource>())
 {
     // 数据目录回退链：自定义目录 → AppData → Home → Temp，全部失败才退化到内存模式。
     if (ensureWritableDataDirectory()) {
         if (openDatabase()) {
+            // config.json 很小且独立于数据库完整性检查：先同步读配置，
+            // 让欢迎页/声音/动效/自定义转盘在首帧就拿到真实值，不依赖 quick_check 完成时间。
+            (void)loadConfig();
+            configPreloaded_ = true;
             beginHealthCheck();
         } else {
             (void)recoverFromCorruption(storageError_);
@@ -195,7 +273,39 @@ BackendBridge::BackendBridge(QObject *parent)
     saveTimer_ = new QTimer(this);
     saveTimer_->setSingleShot(true);
     saveTimer_->setInterval(kSaveDebounceMs);
-    connect(saveTimer_, &QTimer::timeout, this, [this]() { (void)writeState(); });
+    connect(saveTimer_, &QTimer::timeout, this, [this]() {
+        // 兜底：若计时器恰好在动画期间到期，把落盘推迟到 setWheelSpinning(false)。
+        if (wheelSpinning_) {
+            deferredSave_ = true;
+            return;
+        }
+        (void)writeState();
+    });
+
+    // 5s 轮询 WAL 增长，空闲时排队一次分级 checkpoint；动画/事务期间只记 pending。
+    maintenanceTimer_ = new QTimer(this);
+    maintenanceTimer_->setInterval(kMaintenanceIntervalMs);
+    connect(maintenanceTimer_, &QTimer::timeout, this, [this]() {
+        if (!stateLoaded_ || wheelSpinning_ || transactionActive_) {
+            maintenancePending_ = true;
+            return;
+        }
+        if (!storageReady_ || !database_.isValid() || !database_.isOpen()) {
+            return;
+        }
+        const qint64 wal = xieqian::storage::walSizeBytes(dataFilePath());
+        if (wal > 0 && wal != lastObservedWalBytes_) {
+            scheduleStorageMaintenance();
+        }
+    });
+    maintenanceTimer_->start();
+
+    // 轻量 RSS 监控：15s 轮询；构造时先读一次，processMemoryMb 初始即可查询。
+    memoryTimer_ = new QTimer(this);
+    memoryTimer_->setInterval(kMemoryPollIntervalMs);
+    connect(memoryTimer_, &QTimer::timeout, this, [this]() { refreshMemoryUsage(); });
+    memoryTimer_->start();
+    refreshMemoryUsage();
 
     if (QCoreApplication *app = QCoreApplication::instance()) {
         connect(app, &QCoreApplication::aboutToQuit, this, &BackendBridge::flushState);
@@ -297,9 +407,12 @@ bool BackendBridge::ensureSchema()
     }
 
     QString failure;
-    const bool ok = xieqian::storage::runInTransaction(
-        database_,
-        [this, version, &failure]() -> bool {
+    bool ok = false;
+    {
+        TransactionFlag transactionFlag(transactionActive_);
+        ok = xieqian::storage::runInTransaction(
+            database_,
+            [this, version, &failure]() -> bool {
             QSqlQuery work(database_);
             if (version < 1) {
                 const QStringList statements{
@@ -387,6 +500,34 @@ bool BackendBridge::ensureSchema()
                 }
             }
 
+            // v3 → v4（对 v1/v2 同样在这里一次补齐）：原神式祈愿保底与记录。
+            // 与转盘/名单的 history 表完全隔离，不往 history 写任何祈愿记录。
+            const QStringList genshinTables{
+                QStringLiteral("CREATE TABLE IF NOT EXISTS genshin_pity ("
+                               "id INTEGER PRIMARY KEY CHECK(id = 1),"
+                               "pity5 INTEGER NOT NULL DEFAULT 0,"
+                               "pity4 INTEGER NOT NULL DEFAULT 0,"
+                               "guaranteed_up INTEGER NOT NULL DEFAULT 0,"
+                               "radiance_counter INTEGER NOT NULL DEFAULT 0,"
+                               "total_pulls INTEGER NOT NULL DEFAULT 0,"
+                               "updated_at TEXT NOT NULL DEFAULT '')"),
+                QStringLiteral("CREATE TABLE IF NOT EXISTS genshin_history ("
+                               "id INTEGER PRIMARY KEY AUTOINCREMENT,"
+                               "created_at TEXT NOT NULL,"
+                               "name TEXT NOT NULL,"
+                               "rarity INTEGER NOT NULL DEFAULT 3,"
+                               "is_featured INTEGER NOT NULL DEFAULT 0,"
+                               "is_capturing_radiance INTEGER NOT NULL DEFAULT 0,"
+                               "pity5 INTEGER NOT NULL DEFAULT 0,"
+                               "pity4 INTEGER NOT NULL DEFAULT 0)"),
+            };
+            for (const QString &statement : genshinTables) {
+                if (!work.exec(statement)) {
+                    failure = work.lastError().text();
+                    return false;
+                }
+            }
+
             const QStringList indexes{
                 QStringLiteral("CREATE INDEX IF NOT EXISTS idx_roster_position ON roster(position)"),
                 QStringLiteral("CREATE INDEX IF NOT EXISTS idx_history_id ON history(id)"),
@@ -404,8 +545,9 @@ bool BackendBridge::ensureSchema()
                 return false;
             }
             return true;
-        },
-        &failure);
+            },
+            &failure);
+    }
 
     if (!ok) {
         raiseStorageError(QStringLiteral("数据库迁移失败，已回滚：%1").arg(failure));
@@ -422,17 +564,26 @@ void BackendBridge::beginHealthCheck()
     }
 
     healthWatcher_ = new QFutureWatcher<xieqian::storage::Health>(this);
-    healthWatcher_->setFuture(
-        QtConcurrent::run([path]() { return xieqian::storage::quickCheck(path); }));
+    // 仅测试用的可选延迟：让慢盘 quick_check 可复现，验证加载前不会用空内存覆盖数据库。
+    const int testDelayMs =
+        std::clamp(qEnvironmentVariableIntValue("XIEQIAN_TEST_HEALTH_DELAY_MS"), 0, 10000);
+    healthWatcher_->setFuture(QtConcurrent::run([path, testDelayMs]() {
+        if (testDelayMs > 0) {
+            QThread::msleep(static_cast<unsigned long>(testDelayMs));
+        }
+        return xieqian::storage::quickCheck(path);
+    }));
 
-    // 主线程最多等 200ms；期间让事件循环继续跑，避免 UI 冻结。
+    // 主线程最多等 80ms（V1.3.0：200ms → 80ms，冷启动等待更短）；期间让事件循环继续跑，
+    // 避免 UI 冻结。超时后窗口先显示，但 stateLoaded_ 仍为 false：不暴露 storageReady，
+    // 禁止写盘/抽奖/祈愿；quick_check 结果回来由 finishHealthCheck 完成首次加载再放行。
     QEventLoop loop;
     QTimer probe;
     probe.setSingleShot(true);
     connect(&probe, &QTimer::timeout, &loop, &QEventLoop::quit);
     connect(healthWatcher_, &QFutureWatcher<xieqian::storage::Health>::finished, &loop,
             &QEventLoop::quit);
-    probe.start(200);
+    probe.start(kHealthCheckWaitMs);
     loop.exec();
 
     if (healthWatcher_->isFinished()) {
@@ -442,7 +593,7 @@ void BackendBridge::beginHealthCheck()
         return;
     }
 
-    // 超时：先乐观放行，结果回来后补处理。finished 由 QFutureWatcher 在主线程派发。
+    // 超时：保持“加载中”状态，结果回来后补处理。finished 由 QFutureWatcher 在主线程派发。
     connect(healthWatcher_, &QFutureWatcher<xieqian::storage::Health>::finished, this, [this]() {
         QFutureWatcher<xieqian::storage::Health> *watcher = healthWatcher_;
         healthWatcher_ = nullptr;
@@ -459,9 +610,6 @@ void BackendBridge::beginHealthCheck()
         delete watcher;
         return;
     }
-
-    storageReady_ = true;
-    emit storageReadyChanged();
 }
 
 void BackendBridge::finishHealthCheck(const xieqian::storage::Health &health)
@@ -478,14 +626,33 @@ void BackendBridge::finishHealthCheck(const xieqian::storage::Health &health)
 
     if (!ensureSchema()) {
         // 迁移失败时保留原库，不重建、不覆盖。
+        stateLoaded_ = false;
         storageReady_ = false;
         emit storageReadyChanged();
         return;
     }
 
-    // 老版本把状态写在 data.json 里，首次升级时自动迁移进 SQLite。
-    if (migrateLegacyJson()) {
-        (void)readState();
+    // 加载阶段允许旧 data.json 迁移写库；迁移/读取任一失败都不放行存储。
+    stateLoaded_ = true;
+    if (!migrateLegacyJson()) {
+        stateLoaded_ = false;
+        storageReady_ = false;
+        raiseStorageError(QStringLiteral("旧版 data.json 迁移失败，原数据库未被覆盖"));
+        emit storageReadyChanged();
+        return;
+    }
+    if (!readState(false)) {
+        stateLoaded_ = false;
+        storageReady_ = false;
+        emit storageReadyChanged();
+        return;
+    }
+
+    // 欢迎弹窗可能在状态加载完成前触发 markFirstRunSeen()：加载后补上，避免被配置重读覆盖。
+    if (pendingFirstRunSeen_) {
+        pendingFirstRunSeen_ = false;
+        firstRunSeen_ = true;
+        dirty_ = true;
     }
 
     storageReady_ = true;
@@ -496,11 +663,28 @@ void BackendBridge::finishHealthCheck(const xieqian::storage::Health &health)
     emit drawSettingsChanged();
     emit soundEnabledChanged();
     emit motionEnabledChanged();
+    emit genshinStateChanged();
+    emit genshinHistoryChanged();
+    emit genshinSettingsChanged();
+
+    // 补做加载前被推迟的写入（首次启动标记、加载期间修改的偏好）；绝不以空内存覆盖数据库。
+    if (deferredSave_ || dirty_) {
+        if (wheelSpinning_) {
+            deferredSave_ = true;
+        } else {
+            deferredSave_ = false;
+            if (saveTimer_ != nullptr) {
+                saveTimer_->stop();
+            }
+            (void)writeState();
+        }
+    }
 }
 
 bool BackendBridge::recoverFromCorruption(const QString &reason)
 {
     const QString path = dataFilePath();
+    stateLoaded_ = false;
     if (path.isEmpty()) {
         storageReady_ = false;
         emit storageReadyChanged();
@@ -546,13 +730,26 @@ bool BackendBridge::recoverFromCorruption(const QString &reason)
     roster_->clear();
     invalidateRosterIndex();
     history_.clear();
+    genshinPity_ = xieqian::core::GenshinPityState{};
+    genshinHistory_.clear();
+    genshinHistoryRewritePending_ = false;
     drawEngine_->clearDrawnHistory();
     historyRewritePending_ = false;
     roundStateRewritePending_ = false;
-    (void)loadConfig();
+    const bool pendingFirstRun = pendingFirstRunSeen_;
+    pendingFirstRunSeen_ = false;
+    // 构造时已预读 config 的恢复路径保留加载窗口内的偏好改动；只有 openDatabase 失败的
+    // 极端路径尚未预读，才从 config.json 重新加载。
+    if (!configPreloaded_) {
+        (void)loadConfig();
+    }
+    if (pendingFirstRun) {
+        firstRunSeen_ = true;
+    }
 
     qWarning().noquote() << "[DB] recovered | oldFile=" << isolation.target << "| reason=" << reason;
     recoveredDatabasePath_ = isolation.target;
+    stateLoaded_ = true;
     storageReady_ = true;
     emit storageReadyChanged();
     emit storageRecovered(isolation.target);
@@ -562,6 +759,13 @@ bool BackendBridge::recoverFromCorruption(const QString &reason)
     emit drawSettingsChanged();
     emit soundEnabledChanged();
     emit motionEnabledChanged();
+    emit genshinStateChanged();
+    emit genshinHistoryChanged();
+    emit genshinSettingsChanged();
+    if (pendingFirstRun || dirty_ || deferredSave_) {
+        deferredSave_ = false;
+        saveState();
+    }
     return true;
 }
 
@@ -662,6 +866,11 @@ void BackendBridge::applyConfigDefaults()
     lastSelectedWheel_.clear();
     customWheels_.clear();
     firstRunSeen_ = false;
+    genshinModeEnabled_ = true;
+    capturingRadianceEnabled_ = true;
+    genshinDemoRadiance_ = false;
+    genshinQuality_ = 0;
+    genshinFullTenPull_ = false;
 }
 
 bool BackendBridge::applyConfigObject(const QJsonObject &root, bool allowLegacyKeys)
@@ -681,6 +890,13 @@ bool BackendBridge::applyConfigObject(const QJsonObject &root, bool allowLegacyK
     activeWheelName_ = config.value(QStringLiteral("activeWheel")).toString().trimmed();
     lastSelectedWheel_ = config.value(QStringLiteral("lastSelectedWheel")).toString().trimmed();
     firstRunSeen_ = config.value(QStringLiteral("firstRunSeen")).toBool(false);
+    // 祈愿设置：旧 config.json（v1.2.8 及以前）没有这些键时使用默认值。
+    genshinModeEnabled_ = config.value(QStringLiteral("genshinModeEnabled")).toBool(true);
+    capturingRadianceEnabled_ =
+        config.value(QStringLiteral("capturingRadianceEnabled")).toBool(true);
+    genshinDemoRadiance_ = config.value(QStringLiteral("genshinDemoRadiance")).toBool(false);
+    genshinQuality_ = std::clamp(config.value(QStringLiteral("genshinQuality")).toInt(0), 0, 3);
+    genshinFullTenPull_ = config.value(QStringLiteral("genshinFullTenPull")).toBool(false);
 
     customWheels_.clear();
     const QJsonArray wheels = config.value(QStringLiteral("customWheels")).toArray();
@@ -810,6 +1026,11 @@ QJsonObject BackendBridge::configToJson() const
     root.insert(QStringLiteral("lastSelectedWheel"), lastSelectedWheel_);
     root.insert(QStringLiteral("customWheels"), wheelArray);
     root.insert(QStringLiteral("firstRunSeen"), firstRunSeen_);
+    root.insert(QStringLiteral("genshinModeEnabled"), genshinModeEnabled_);
+    root.insert(QStringLiteral("capturingRadianceEnabled"), capturingRadianceEnabled_);
+    root.insert(QStringLiteral("genshinDemoRadiance"), genshinDemoRadiance_);
+    root.insert(QStringLiteral("genshinQuality"), genshinQuality_);
+    root.insert(QStringLiteral("genshinFullTenPull"), genshinFullTenPull_);
     return root;
 }
 
@@ -839,7 +1060,7 @@ bool BackendBridge::saveConfig()
     return true;
 }
 
-bool BackendBridge::readState()
+bool BackendBridge::readState(bool reloadConfig)
 {
     if (!storageReady_) {
         return false;
@@ -917,25 +1138,87 @@ bool BackendBridge::readState()
     }
     drawEngine_->setDrawnHistory(drawnHistory);
 
-    // 配置在 SQLite 之外；loadConfig 会优先读 config.json，缺失时迁移旧 Config 表。
-    (void)loadConfig();
+    // ── 祈愿保底状态与最近 1000 条记录（独立于转盘 history / round_state）──
+    genshinPity_ = xieqian::core::GenshinPityState{};
+    genshinHistory_.clear();
+    genshinHistoryRewritePending_ = false;
+    {
+        QSqlQuery query(database_);
+        if (!query.exec(QStringLiteral(
+                "SELECT pity5, pity4, guaranteed_up, radiance_counter, total_pulls "
+                "FROM genshin_pity WHERE id = 1"))) {
+            raiseStorageError(QStringLiteral("读取祈愿保底失败：%1").arg(query.lastError().text()));
+            return false;
+        }
+        if (query.next()) {
+            xieqian::core::GenshinPityState loaded;
+            loaded.pity5 = query.value(0).toInt();
+            loaded.pity4 = query.value(1).toInt();
+            loaded.guaranteedUP = query.value(2).toInt() != 0;
+            loaded.radianceCounter = query.value(3).toInt();
+            loaded.totalPulls = query.value(4).toInt();
+            loaded.normalize();
+            genshinPity_ = loaded;
+        }
+        // 没有行时保持默认（fresh 状态），首次祈愿后写入。
+    }
+    {
+        QSqlQuery query(database_);
+        if (!query.exec(QStringLiteral(
+                "SELECT created_at, name, rarity, is_featured, is_capturing_radiance, "
+                "pity5, pity4 FROM genshin_history ORDER BY id DESC LIMIT %1")
+                            .arg(kGenshinHistoryRetentionLimit))) {
+            raiseStorageError(QStringLiteral("读取祈愿记录失败：%1").arg(query.lastError().text()));
+            return false;
+        }
+        while (query.next()) {
+            GenshinHistoryEntry entry;
+            entry.time = query.value(0).toString();
+            entry.name = query.value(1).toString();
+            const int rarity = query.value(2).toInt();
+            entry.rarity = (rarity == 4 || rarity == 5) ? rarity : 3;
+            entry.isFeatured = query.value(3).toInt() != 0;
+            entry.isCapturingRadiance = query.value(4).toInt() != 0;
+            entry.pity5 = std::clamp(query.value(5).toInt(), 0, 90);
+            entry.pity4 = std::clamp(query.value(6).toInt(), 0, 10);
+            if (!entry.name.isEmpty()) {
+                genshinHistory_.push_back(std::move(entry));
+            }
+        }
+        // 查询按 id 倒序取最近 1000 条，翻回时间正序（旧 → 新），与内存追加顺序一致。
+        std::reverse(genshinHistory_.begin(), genshinHistory_.end());
+    }
+
+    // 配置在 SQLite 之外；构造时已预读，启动路径传 false 以免覆盖加载期间的用户改动。
+    if (reloadConfig) {
+        (void)loadConfig();
+    }
     lastError_.clear();
     return true;
 }
 
 bool BackendBridge::writeState()
 {
+    // 首次加载完成前，内存里的名单/历史/祈愿/配置都是空默认值：绝不允许回写数据库。
+    if (!stateLoaded_) {
+        deferredSave_ = true;
+        return false;
+    }
     if (!storageReady_ || !database_.isOpen()) {
         return false;
     }
 
     const bool rewriteHistory = historyRewritePending_;
     const bool rewriteRound = roundStateRewritePending_;
+    const bool rewriteGenshin = genshinHistoryRewritePending_;
     QString failure;
 
-    const bool ok = xieqian::storage::runInTransaction(
-        database_,
-        [this, rewriteHistory, rewriteRound, &failure]() -> bool {
+    bool ok = false;
+    {
+        TransactionFlag transactionFlag(transactionActive_);
+        ok = xieqian::storage::runInTransaction(
+            database_,
+            [this, rewriteHistory, rewriteRound, rewriteGenshin, &failure]() -> bool {
             QSqlQuery query(database_);
 
             // 名单全量重写：人数少、顺序敏感，一次性覆盖最不容易产生半截状态。
@@ -993,9 +1276,31 @@ bool BackendBridge::writeState()
                     return false;
                 }
             }
+
+            // 祈愿保底始终从内存回写：避免设置/名单等其它保存路径把保底覆盖成旧值。
+            if (!upsertGenshinPityRow(genshinPity_, failure)) {
+                return false;
+            }
+            // 祈愿记录只有清空/导入/旧 JSON 迁移后才需要整表重写；普通祈愿在自身事务内追加。
+            if (rewriteGenshin) {
+                QSqlQuery clearHistory(database_);
+                if (!clearHistory.exec(QStringLiteral("DELETE FROM genshin_history"))) {
+                    failure = clearHistory.lastError().text();
+                    return false;
+                }
+                QVector<GenshinHistoryEntry> entries;
+                entries.reserve(static_cast<qsizetype>(genshinHistory_.size()));
+                for (const GenshinHistoryEntry &entry : genshinHistory_) {
+                    entries.push_back(entry);
+                }
+                if (!insertGenshinHistoryRows(entries, failure)) {
+                    return false;
+                }
+            }
             return true;
-        },
-        &failure);
+            },
+            &failure);
+    }
 
     if (!ok) {
         raiseStorageError(QStringLiteral("保存数据失败：%1").arg(failure));
@@ -1005,7 +1310,10 @@ bool BackendBridge::writeState()
 
     historyRewritePending_ = false;
     roundStateRewritePending_ = false;
+    genshinHistoryRewritePending_ = false;
     dirty_ = false;
+    deferredSave_ = false;
+    noteWriteCommitted();
 
     if (!saveConfig()) {
         raiseStorageError(QStringLiteral("设置保存失败：无法写入 config.json"));
@@ -1063,6 +1371,15 @@ bool BackendBridge::migrateLegacyJson()
 void BackendBridge::saveState()
 {
     dirty_ = true;
+    // 写冻结：动画期间不启动 debounce 计时器，改动挂到 deferredSave_，由 setWheelSpinning(false) 补做。
+    // 首次加载完成前同样只记录，由 finishHealthCheck 加载真实状态后再补写。
+    if (!stateLoaded_ || wheelSpinning_) {
+        deferredSave_ = true;
+        if (saveTimer_ != nullptr) {
+            saveTimer_->stop();
+        }
+        return;
+    }
     if (saveTimer_ != nullptr) {
         saveTimer_->start();
     } else {
@@ -1072,11 +1389,168 @@ void BackendBridge::saveState()
 
 void BackendBridge::flushState()
 {
+    // 强制落盘（抽奖/祈愿事务前、退出、导入前）：忽略写冻结，保证退出前不丢数据。
+    if (!stateLoaded_) {
+        return;  // 尚未加载真实状态时退出：保留磁盘原状，不能用空内存覆盖。
+    }
     if (saveTimer_ != nullptr) {
         saveTimer_->stop();
     }
     if (dirty_) {
         (void)writeState();
+    }
+}
+
+// ─────────────────────────────────────────────────────────────
+// 流畅性：写冻结 / 分级 WAL checkpoint / 内存监控
+// ─────────────────────────────────────────────────────────────
+
+void BackendBridge::setWheelSpinning(bool spinning)
+{
+    if (wheelSpinning_ == spinning) {
+        return;
+    }
+    wheelSpinning_ = spinning;
+
+    if (spinning) {
+        // 动画开始：冻结 debounce 落盘与 WAL checkpoint，已排队的改动转入 deferredSave_。
+        if (saveTimer_ != nullptr && saveTimer_->isActive()) {
+            saveTimer_->stop();
+        }
+        if (dirty_) {
+            deferredSave_ = true;
+        }
+        if (maintenanceScheduled_ || maintenancePending_) {
+            maintenancePending_ = true;
+        }
+        return;
+    }
+
+    // 动画结束：立即补做被推迟的落盘（配置/名单等），再排队 checkpoint。
+    if (stateLoaded_ && (deferredSave_ || dirty_)) {
+        deferredSave_ = false;
+        if (saveTimer_ != nullptr) {
+            saveTimer_->stop();
+        }
+        if (!writeState()) {
+            qWarning().noquote() << "[FREEZE] deferred save failed | reason=" << storageError_;
+        }
+    }
+    if (stateLoaded_ && maintenancePending_) {
+        scheduleStorageMaintenance();
+    }
+}
+
+void BackendBridge::noteWriteCommitted()
+{
+    ++writeTransactionCount_;
+    if (writeTransactionCount_ % kCheckpointEveryWrites == 0) {
+        scheduleStorageMaintenance();
+    }
+}
+
+void BackendBridge::scheduleStorageMaintenance()
+{
+    if (maintenanceScheduled_) {
+        return;
+    }
+    maintenanceScheduled_ = true;
+    // 空闲排队：让当前事务/信号处理先完成，再在事件循环中执行 checkpoint。
+    QTimer::singleShot(0, this, [this]() {
+        maintenanceScheduled_ = false;
+        (void)runStorageMaintenance();
+    });
+}
+
+bool BackendBridge::runStorageMaintenance()
+{
+    if (!stateLoaded_ || !storageReady_ || !database_.isValid() || !database_.isOpen()) {
+        return false;
+    }
+    // 动画期间与事务内一律不 checkpoint：只记 pending，等 setWheelSpinning(false) / 事务结束后补做。
+    if (wheelSpinning_ || transactionActive_) {
+        maintenancePending_ = true;
+        return false;
+    }
+    if (storageMaintenanceBusy_) {
+        return false;
+    }
+
+    storageMaintenanceBusy_ = true;
+    emit storageMaintenanceChanged();
+
+    const QString path = dataFilePath();
+    const qint64 before = xieqian::storage::walSizeBytes(path);
+    const QString firstMode =
+        before > kWalCheckpointThresholdBytes ? QStringLiteral("FULL") : QStringLiteral("PASSIVE");
+
+    const xieqian::storage::CheckpointResult first =
+        xieqian::storage::walCheckpoint(database_, firstMode);
+    qint64 after = xieqian::storage::walSizeBytes(path);
+    bool ok = first.ok;
+    if (first.ok) {
+        qInfo().noquote() << "[WAL] checkpoint | mode=" << firstMode << "| before=" << before
+                          << "| after=" << after << "| busy=" << first.busy
+                          << "| log=" << first.logFrames
+                          << "| checkpointed=" << first.checkpointedFrames;
+    } else {
+        qWarning().noquote() << "[WAL] checkpoint failed | mode=" << firstMode
+                             << "| before=" << before << "| error=" << first.error;
+    }
+
+    // 若 checkpoint 后 WAL 仍超过阈值（或 FULL 未截断文件），升级为 TRUNCATE 强制回收。
+    if (ok && after > kWalCheckpointThresholdBytes) {
+        const xieqian::storage::CheckpointResult second =
+            xieqian::storage::walCheckpoint(database_, QStringLiteral("TRUNCATE"));
+        after = xieqian::storage::walSizeBytes(path);
+        if (second.ok) {
+            qInfo().noquote() << "[WAL] truncate | before=" << before << "| after=" << after
+                              << "| busy=" << second.busy << "| log=" << second.logFrames
+                              << "| checkpointed=" << second.checkpointedFrames;
+        } else {
+            qWarning().noquote() << "[WAL] truncate failed | error=" << second.error;
+        }
+    }
+
+    if (ok) {
+        lastObservedWalBytes_ = after;
+        maintenancePending_ = false;
+    }
+
+    storageMaintenanceBusy_ = false;
+    emit storageMaintenanceChanged();
+    return ok;
+}
+
+qint64 BackendBridge::walSizeBytes() const
+{
+    if (dataDirectory_.isEmpty()) {
+        return 0;
+    }
+    return xieqian::storage::walSizeBytes(
+        QDir(dataDirectory_).filePath(QStringLiteral("data.db")));
+}
+
+void BackendBridge::refreshMemoryUsage()
+{
+    const int rssMb = readProcessRssMb();
+    if (rssMb != processMemoryMb_) {
+        processMemoryMb_ = rssMb;
+        emit memoryUpdated();
+    }
+    if (rssMb <= 0) {
+        return;  // 不支持的平台不做阈值告警
+    }
+    if (rssMb > kMemoryPressureThresholdMb) {
+        // 跨阈值去重：持续高于阈值只发一次，回落到 rearm 线以下才重新武装。
+        if (!memoryPressureActive_) {
+            memoryPressureActive_ = true;
+            qWarning().noquote() << "[MEM] pressure | rssMb=" << rssMb
+                                 << "| thresholdMb=" << kMemoryPressureThresholdMb;
+            emit memoryPressure(rssMb);
+        }
+    } else if (rssMb < kMemoryPressureRearmMb) {
+        memoryPressureActive_ = false;
     }
 }
 
@@ -1261,6 +1735,10 @@ void BackendBridge::trimHistoryToRetention()
 QVariantList BackendBridge::performRosterDraw(int requestedCount, bool single)
 {
     QVariantList result;
+    if (!stateLoaded_) {
+        lastError_ = QStringLiteral("数据正在加载，请稍候再试");
+        return result;
+    }
     const std::vector<xieqian::core::Participant> pool = roster_->enabledParticipants();
     if (pool.empty()) {
         return result;
@@ -1270,6 +1748,8 @@ QVariantList BackendBridge::performRosterDraw(int requestedCount, bool single)
     // 抽奖前先把待落盘的名单/设置刷到磁盘，保证“抽奖事务”读到的权重与界面一致。
     flushState();
 
+    // 事务期间禁止 WAL checkpoint（runStorageMaintenance 会拒绝并记 pending）。
+    TransactionFlag transactionFlag(transactionActive_);
     const bool canPersist = storageReady_ && database_.isOpen();
     const std::vector<std::string> previousDrawn = drawEngine_->drawnHistory();
 
@@ -1317,6 +1797,7 @@ QVariantList BackendBridge::performRosterDraw(int requestedCount, bool single)
         qInfo().noquote() << "[DRAW] committed | strategy=" << static_cast<int>(outcome.strategy)
                           << "| winners=" << static_cast<int>(outcome.winners.size())
                           << "| pool=" << static_cast<int>(pool.size());
+        noteWriteCommitted();
     } else {
         emit storageWriteFailed(QStringLiteral("数据存储不可用，本次抽奖结果只保留在内存中"));
     }
@@ -1358,6 +1839,10 @@ QVariantList BackendBridge::drawMultipleWinners()
 
 QString BackendBridge::performCustomWheelDraw(const QStringList &options)
 {
+    if (!stateLoaded_) {
+        lastError_ = QStringLiteral("数据正在加载，请稍候再试");
+        return QString();
+    }
     QStringList cleaned;
     cleaned.reserve(options.size());
     for (const QString &raw : options) {
@@ -1381,6 +1866,8 @@ QString BackendBridge::performCustomWheelDraw(const QStringList &options)
 
     flushState();
 
+    // 事务期间禁止 WAL checkpoint（runStorageMaintenance 会拒绝并记 pending）。
+    TransactionFlag transactionFlag(transactionActive_);
     const bool canPersist = storageReady_ && database_.isOpen();
     QString failure;
     if (canPersist && !xieqian::storage::beginImmediate(database_, &failure)) {
@@ -1413,6 +1900,7 @@ QString BackendBridge::performCustomWheelDraw(const QStringList &options)
             emit storageWriteFailed(storageError_);
             return QString();
         }
+        noteWriteCommitted();
     } else {
         emit storageWriteFailed(QStringLiteral("数据存储不可用，本次抽奖结果只保留在内存中"));
     }
@@ -1514,7 +2002,7 @@ double BackendBridge::getEffectiveWeight(const QString &id) const
     return 0.0;
 }
 
-QVariantMap BackendBridge::historyToVariant(const HistoryEntry &entry) const
+QVariantMap BackendBridge::historyToVariant(const HistoryEntry &entry)
 {
     QVariantMap record;
     record.insert(QStringLiteral("name"), entry.name);
@@ -1531,19 +2019,51 @@ QVariantList BackendBridge::getHistory()
     return history;
 }
 
+void BackendBridge::requestHistory(const QString &requestId)
+{
+    // 主线程把历史拷贝成共享快照；工作线程只做 QVariant 转换，不触碰 QSqlDatabase / this。
+    auto entries = std::make_shared<std::vector<HistoryEntry>>(history_);
+    auto *watcher = new QFutureWatcher<QVariantList>(this);
+    connect(watcher, &QFutureWatcher<QVariantList>::finished, this,
+            [this, watcher, requestId]() {
+                const QVariantList history = watcher->result();
+                watcher->deleteLater();
+                emit historyReady(requestId, history);
+            });
+    watcher->setFuture(QtConcurrent::run([entries]() {
+        QVariantList history;
+        history.reserve(static_cast<qsizetype>(entries->size()));
+        for (auto entry = entries->rbegin(); entry != entries->rend(); ++entry) {
+            history.append(BackendBridge::historyToVariant(*entry));
+        }
+        return history;
+    }));
+}
+
 void BackendBridge::clearHistory()
 {
+    if (!stateLoaded_) {
+        lastError_ = QStringLiteral("数据正在加载，请稍候再试");
+        return;
+    }
     if (history_.empty()) {
         return;
     }
     history_.clear();
     historyRewritePending_ = true;
     saveState();
+    if (!wheelSpinning_) {
+        flushState();  // 清空类操作立即落盘，避免 220ms 防抖窗口内退出导致“清空又回来”。
+    }
     emit historyUpdated();
 }
 
 void BackendBridge::clearAllData()
 {
+    if (!stateLoaded_) {
+        lastError_ = QStringLiteral("数据正在加载，请稍候再试");
+        return;
+    }
     // 只清除名单、历史与本轮防连抽状态；自定义转盘与偏好设置保留。
     roster_->clear();
     invalidateRosterIndex();
@@ -1552,16 +2072,353 @@ void BackendBridge::clearAllData()
     historyRewritePending_ = true;
     roundStateRewritePending_ = true;
     saveState();
+    if (!wheelSpinning_) {
+        flushState();
+    }
     emit rosterUpdated();
     emit historyUpdated();
 }
 
 void BackendBridge::resetDrawStats()
 {
+    if (!stateLoaded_) {
+        lastError_ = QStringLiteral("数据正在加载，请稍候再试");
+        return;
+    }
     drawEngine_->clearDrawnHistory();
     roundStateRewritePending_ = true;
     saveState();
+    if (!wheelSpinning_) {
+        flushState();
+    }
     emit rosterUpdated();
+}
+
+// ─────────────────────────────────────────────────────────────
+// 祈愿（原神式，独立于转盘 / 名单 / 历史）
+// ─────────────────────────────────────────────────────────────
+
+QVariantMap BackendBridge::genshinItemToVariant(const xieqian::core::GenshinItem &item)
+{
+    QVariantMap record;
+    record.insert(QStringLiteral("name"), QString::fromStdString(item.name));
+    record.insert(QStringLiteral("rarity"), static_cast<int>(item.rarity));
+    record.insert(QStringLiteral("isFeatured"), item.isFeatured);
+    record.insert(QStringLiteral("isCapturingRadiance"), item.isCapturingRadiance);
+    return record;
+}
+
+QVariantMap BackendBridge::genshinHistoryToVariant(const GenshinHistoryEntry &entry)
+{
+    QVariantMap record;
+    record.insert(QStringLiteral("name"), entry.name);
+    record.insert(QStringLiteral("rarity"), entry.rarity);
+    record.insert(QStringLiteral("isFeatured"), entry.isFeatured);
+    record.insert(QStringLiteral("isCapturingRadiance"), entry.isCapturingRadiance);
+    record.insert(QStringLiteral("time"), entry.time);
+    return record;
+}
+
+QVariantList BackendBridge::buildGenshinHistoryList(int limit) const
+{
+    QVariantList list;
+    const int total = static_cast<int>(genshinHistory_.size());
+    const int count = limit > 0 ? std::min(limit, total) : total;
+    list.reserve(count);
+    // 内存按旧 → 新追加；对外倒序（最新一条在最前）。
+    for (int offset = 0; offset < count; ++offset) {
+        const std::size_t index =
+            genshinHistory_.size() - 1 - static_cast<std::size_t>(offset);
+        list.append(genshinHistoryToVariant(genshinHistory_[index]));
+    }
+    return list;
+}
+
+QVector<BackendBridge::GenshinHistoryEntry> BackendBridge::buildGenshinHistoryEntries(
+    const xieqian::core::GenshinPityState &before,
+    const xieqian::core::GenshinPullOutcome &outcome) const
+{
+    QVector<GenshinHistoryEntry> entries;
+    entries.reserve(static_cast<qsizetype>(outcome.items.size()));
+    // genshin_history.pity5 / pity4 记录「该抽发生时的累计垫抽数（含本次）」：
+    // 由抽前状态与每抽稀有度重建，规则与 core 一致（5★ 双清零；4★ 清 pity4、pity5 继续累计；
+    // 3★ 两者继续累计）。仅作审计，不参与任何概率计算。
+    int pity5 = std::clamp(before.pity5, 0, 89);
+    int pity4 = std::clamp(before.pity4, 0, 9);
+    const QString time = normalizedTimestamp();
+    for (const xieqian::core::GenshinItem &item : outcome.items) {
+        GenshinHistoryEntry entry;
+        entry.time = time;
+        entry.name = QString::fromStdString(item.name);
+        const int rarity = static_cast<int>(item.rarity);
+        entry.rarity = (rarity == 4 || rarity == 5) ? rarity : 3;
+        entry.isFeatured = item.isFeatured;
+        entry.isCapturingRadiance = item.isCapturingRadiance;
+        const int candidate5 = pity5 + 1;
+        const int candidate4 = pity4 + 1;
+        entry.pity5 = candidate5;
+        entry.pity4 = candidate4;
+        entries.push_back(entry);
+
+        if (entry.rarity == 5) {
+            pity5 = 0;
+            pity4 = 0;
+        } else if (entry.rarity == 4) {
+            pity5 = candidate5;
+            pity4 = 0;
+        } else {
+            pity5 = candidate5;
+            pity4 = candidate4;
+        }
+    }
+    return entries;
+}
+
+bool BackendBridge::upsertGenshinPityRow(const xieqian::core::GenshinPityState &state,
+                                         QString &error)
+{
+    QSqlQuery query(database_);
+    if (!query.prepare(QStringLiteral(
+            "INSERT OR REPLACE INTO genshin_pity"
+            "(id, pity5, pity4, guaranteed_up, radiance_counter, total_pulls, updated_at) "
+            "VALUES(1, ?, ?, ?, ?, ?, ?)"))) {
+        error = query.lastError().text();
+        return false;
+    }
+    query.bindValue(0, state.pity5);
+    query.bindValue(1, state.pity4);
+    query.bindValue(2, state.guaranteedUP ? 1 : 0);
+    query.bindValue(3, state.radianceCounter);
+    query.bindValue(4, state.totalPulls);
+    query.bindValue(5, normalizedTimestamp());
+    if (!query.exec()) {
+        error = query.lastError().text();
+        return false;
+    }
+    return true;
+}
+
+bool BackendBridge::insertGenshinHistoryRows(const QVector<GenshinHistoryEntry> &entries,
+                                             QString &error)
+{
+    if (entries.isEmpty()) {
+        return true;
+    }
+    QSqlQuery query(database_);
+    if (!query.prepare(QStringLiteral(
+            "INSERT INTO genshin_history"
+            "(created_at, name, rarity, is_featured, is_capturing_radiance, pity5, pity4) "
+            "VALUES(?, ?, ?, ?, ?, ?, ?)"))) {
+        error = query.lastError().text();
+        return false;
+    }
+    for (const GenshinHistoryEntry &entry : entries) {
+        query.bindValue(0, entry.time.isNull() ? QStringLiteral("") : entry.time);
+        query.bindValue(1, entry.name.isNull() ? QStringLiteral("") : entry.name);
+        query.bindValue(2, entry.rarity);
+        query.bindValue(3, entry.isFeatured ? 1 : 0);
+        query.bindValue(4, entry.isCapturingRadiance ? 1 : 0);
+        query.bindValue(5, entry.pity5);
+        query.bindValue(6, entry.pity4);
+        if (!query.exec()) {
+            error = query.lastError().text();
+            return false;
+        }
+    }
+    return true;
+}
+
+bool BackendBridge::pruneGenshinHistoryRows(QString &error)
+{
+    QSqlQuery query(database_);
+    if (!query.exec(QStringLiteral(
+            "DELETE FROM genshin_history WHERE id NOT IN "
+            "(SELECT id FROM genshin_history ORDER BY id DESC LIMIT %1)")
+                        .arg(kGenshinHistoryRetentionLimit))) {
+        error = query.lastError().text();
+        return false;
+    }
+    return true;
+}
+
+void BackendBridge::trimGenshinHistoryMemory()
+{
+    if (genshinHistory_.size() <= static_cast<std::size_t>(kGenshinHistoryRetentionLimit)) {
+        return;
+    }
+    const std::size_t excess =
+        genshinHistory_.size() - static_cast<std::size_t>(kGenshinHistoryRetentionLimit);
+    genshinHistory_.erase(genshinHistory_.begin(),
+                          genshinHistory_.begin() + static_cast<std::ptrdiff_t>(excess));
+}
+
+QVariantList BackendBridge::performGenshinPull(int requestedCount)
+{
+    const int count = std::clamp(requestedCount, 1, 10);
+    lastError_.clear();
+    if (!stateLoaded_) {
+        lastError_ = QStringLiteral("数据正在加载，请稍候再试");
+        return {};
+    }
+
+    // 先快照内存状态；在 nextState 上抽取，只有成功（落库或内存模式）才写回 genshinPity_。
+    const xieqian::core::GenshinPityState previousState = genshinPity_;
+    xieqian::core::GenshinPityState nextState = previousState;
+    xieqian::core::GenshinGachaConfig config;
+    config.capturingRadianceEnabled = capturingRadianceEnabled_;
+    // 演示开关只作用于本次 pull：单抽整抽强制明光；十连仅第一抽（由 core 处理）。
+    const bool demoRequested = genshinDemoRadiance_;
+    config.demoForceRadiance = demoRequested;
+
+    const xieqian::core::GenshinPullOutcome outcome =
+        genshinGacha_->pullMany(nextState, count, *genshinRandom_, config);
+    if (outcome.items.empty()) {
+        return {};
+    }
+    nextState.normalize();
+    const QVector<GenshinHistoryEntry> entries =
+        buildGenshinHistoryEntries(previousState, outcome);
+
+    const bool canPersist = storageReady_ && database_.isValid() && database_.isOpen();
+    if (canPersist) {
+        QString failure;
+        bool ok = false;
+        {
+            TransactionFlag transactionFlag(transactionActive_);
+            ok = xieqian::storage::runInTransaction(
+                database_,
+                [this, &nextState, &entries, &failure]() -> bool {
+                    if (!upsertGenshinPityRow(nextState, failure)) {
+                        return false;
+                    }
+                    if (!insertGenshinHistoryRows(entries, failure)) {
+                        return false;
+                    }
+                    if (!pruneGenshinHistoryRows(failure)) {
+                        return false;
+                    }
+                    return true;
+                },
+                &failure);
+        }
+        if (!ok) {
+            // 事务失败：回滚内存状态（不推进保底、不追加记录），保留 genshinDemoRadiance 原值。
+            genshinPity_ = previousState;
+            raiseStorageError(QStringLiteral("祈愿结果写入失败，已回滚：%1").arg(failure));
+            lastError_ = storageError_;
+            emit storageWriteFailed(storageError_);
+            return {};
+        }
+        noteWriteCommitted();
+    }
+
+    // 成功：写回内存状态并追加记录（内存模式下同样保留，只是不落库）。
+    genshinPity_ = nextState;
+    genshinHistory_.insert(genshinHistory_.end(), entries.begin(), entries.end());
+    trimGenshinHistoryMemory();
+
+    QVariantList items;
+    items.reserve(static_cast<qsizetype>(outcome.items.size()));
+    for (const xieqian::core::GenshinItem &item : outcome.items) {
+        items.append(genshinItemToVariant(item));
+    }
+
+    if (!canPersist) {
+        emit storageWriteFailed(QStringLiteral("数据存储不可用，本次祈愿结果只保留在内存中"));
+    }
+
+    // 演示开关只生效一次：成功返回结果后清回 false。动画冻结期间推迟到 setWheelSpinning(false)
+    // 再随 writeState 落盘；其它情况立即写 config.json。失败/回滚路径保留 true。
+    if (demoRequested) {
+        genshinDemoRadiance_ = false;
+        if (wheelSpinning_) {
+            deferredSave_ = true;
+        } else if (!saveConfig()) {
+            qWarning().noquote() << "[CFG] unable to persist cleared genshinDemoRadiance";
+        }
+        emit genshinSettingsChanged();
+    }
+
+    emit genshinResultReady(items);
+    emit genshinStateChanged();
+    emit genshinHistoryChanged();
+    return items;
+}
+
+QVariantList BackendBridge::pullGenshinSingle()
+{
+    return performGenshinPull(1);
+}
+
+QVariantList BackendBridge::pullGenshinTen()
+{
+    return performGenshinPull(10);
+}
+
+QVariantList BackendBridge::genshinHistory()
+{
+    return buildGenshinHistoryList(kGenshinRecentHistoryLimit);
+}
+
+void BackendBridge::clearGenshinHistory()
+{
+    if (!stateLoaded_) {
+        lastError_ = QStringLiteral("数据正在加载，请稍候再试");
+        return;
+    }
+    if (genshinHistory_.empty()) {
+        return;
+    }
+    genshinHistory_.clear();
+    genshinHistoryRewritePending_ = true;
+    saveState();
+    if (!wheelSpinning_) {
+        flushState();
+    }
+    emit genshinHistoryChanged();
+}
+
+void BackendBridge::resetGenshinPity()
+{
+    lastError_.clear();
+    if (!stateLoaded_) {
+        lastError_ = QStringLiteral("数据正在加载，请稍候再试");
+        return;
+    }
+    const xieqian::core::GenshinPityState previous = genshinPity_;
+    xieqian::core::GenshinPityState next = previous;
+    // 只清保底/大保底/明光计数；totalPulls 累计与祈愿记录保留（契约约定）。
+    next.pity5 = 0;
+    next.pity4 = 0;
+    next.guaranteedUP = false;
+    next.radianceCounter = 0;
+    next.normalize();
+
+    const bool canPersist = storageReady_ && database_.isValid() && database_.isOpen();
+    if (canPersist) {
+        QString failure;
+        bool ok = false;
+        {
+            TransactionFlag transactionFlag(transactionActive_);
+            ok = xieqian::storage::runInTransaction(
+                database_,
+                [this, &next, &failure]() -> bool {
+                    return upsertGenshinPityRow(next, failure);
+                },
+                &failure);
+        }
+        if (!ok) {
+            genshinPity_ = previous;
+            raiseStorageError(QStringLiteral("重置祈愿保底失败，已回滚：%1").arg(failure));
+            lastError_ = storageError_;
+            emit storageWriteFailed(storageError_);
+            return;
+        }
+        noteWriteCommitted();
+    }
+
+    genshinPity_ = next;
+    emit genshinStateChanged();
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -1571,6 +2428,12 @@ void BackendBridge::resetDrawStats()
 void BackendBridge::requestRosterImport(const QString &filePath, const QString &requestId)
 {
     lastError_.clear();
+
+    if (!stateLoaded_) {
+        lastError_ = QStringLiteral("数据正在加载，请稍候再试");
+        emit rosterImportFinished(requestId, QVariantList{}, lastError_);
+        return;
+    }
 
     if (filePath.isEmpty()) {
         emit rosterImportFinished(requestId, QVariantList{}, QStringLiteral("没有选择文件"));
@@ -1639,6 +2502,10 @@ void BackendBridge::requestRosterImport(const QString &filePath, const QString &
 
 int BackendBridge::appendEntriesToRoster(const QVariantList &entries)
 {
+    if (!stateLoaded_) {
+        lastError_ = QStringLiteral("数据正在加载，请稍候再试");
+        return 0;
+    }
     if (entries.isEmpty()) {
         return 0;
     }
@@ -1936,6 +2803,117 @@ void BackendBridge::setMotionEnabled(bool enabled)
     emit motionEnabledChanged();
 }
 
+bool BackendBridge::genshinModeEnabled() const
+{
+    return genshinModeEnabled_;
+}
+
+void BackendBridge::setGenshinModeEnabled(bool enabled)
+{
+    if (genshinModeEnabled_ == enabled) {
+        return;
+    }
+    genshinModeEnabled_ = enabled;
+    saveState();
+    emit genshinSettingsChanged();
+}
+
+bool BackendBridge::capturingRadianceEnabled() const
+{
+    return capturingRadianceEnabled_;
+}
+
+void BackendBridge::setCapturingRadianceEnabled(bool enabled)
+{
+    if (capturingRadianceEnabled_ == enabled) {
+        return;
+    }
+    capturingRadianceEnabled_ = enabled;
+    saveState();
+    emit genshinSettingsChanged();
+}
+
+bool BackendBridge::genshinDemoRadiance() const
+{
+    return genshinDemoRadiance_;
+}
+
+void BackendBridge::setGenshinDemoRadiance(bool enabled)
+{
+    if (genshinDemoRadiance_ == enabled) {
+        return;
+    }
+    genshinDemoRadiance_ = enabled;
+    saveState();
+    emit genshinSettingsChanged();
+}
+
+int BackendBridge::genshinQuality() const
+{
+    return genshinQuality_;
+}
+
+void BackendBridge::setGenshinQuality(int quality)
+{
+    const int next = std::clamp(quality, 0, 3);  // 0 自动 / 1 高 / 2 中 / 3 低
+    if (genshinQuality_ == next) {
+        return;
+    }
+    genshinQuality_ = next;
+    saveState();
+    emit genshinSettingsChanged();
+}
+
+bool BackendBridge::genshinFullTenPull() const
+{
+    return genshinFullTenPull_;
+}
+
+void BackendBridge::setGenshinFullTenPull(bool enabled)
+{
+    if (genshinFullTenPull_ == enabled) {
+        return;
+    }
+    genshinFullTenPull_ = enabled;
+    saveState();
+    emit genshinSettingsChanged();
+}
+
+int BackendBridge::pity5() const
+{
+    return genshinPity_.pity5;
+}
+
+int BackendBridge::pity4() const
+{
+    return genshinPity_.pity4;
+}
+
+bool BackendBridge::guaranteedUP() const
+{
+    return genshinPity_.guaranteedUP;
+}
+
+int BackendBridge::radianceCounter() const
+{
+    return genshinPity_.radianceCounter;
+}
+
+int BackendBridge::genshinPulls() const
+{
+    return genshinPity_.totalPulls;
+}
+
+int BackendBridge::processMemoryMb() const
+{
+    return processMemoryMb_;
+}
+
+bool BackendBridge::storageMaintenanceBusy() const
+{
+    return storageMaintenanceBusy_;
+}
+
 bool BackendBridge::isFirstRun() const
 {
     return !firstRunSeen_;
@@ -1947,12 +2925,19 @@ void BackendBridge::markFirstRunSeen()
         return;
     }
     firstRunSeen_ = true;
+    if (!stateLoaded_) {
+        // 欢迎弹窗在慢启动窗口内触发：先记下，等真实配置/名单加载完成后再落盘。
+        pendingFirstRunSeen_ = true;
+        dirty_ = true;
+        return;
+    }
     saveState();
 }
 
 bool BackendBridge::storageReady() const
 {
-    return storageReady_;
+    // 对外语义：数据库已打开且首次状态加载成功；加载期间（慢 quick_check）UI 不显示“就绪”。
+    return storageReady_ && stateLoaded_;
 }
 
 QString BackendBridge::storageError() const
@@ -2026,6 +3011,10 @@ QString BackendBridge::chooseRestorePath()
 bool BackendBridge::exportData(const QString &filePath)
 {
     lastError_.clear();
+    if (!stateLoaded_) {
+        lastError_ = QStringLiteral("数据正在加载，请稍候再试");
+        return false;
+    }
     if (filePath.isEmpty()) {
         lastError_ = QStringLiteral("没有选择备份路径");
         return false;
@@ -2175,6 +3164,10 @@ bool BackendBridge::replaceDatabaseFromFile(const QString &sourcePath, QString &
 bool BackendBridge::importData(const QString &filePath)
 {
     lastError_.clear();
+    if (!stateLoaded_) {
+        lastError_ = QStringLiteral("数据正在加载，请稍候再试");
+        return false;
+    }
     if (filePath.isEmpty()) {
         lastError_ = QStringLiteral("没有选择备份文件");
         return false;
@@ -2283,6 +3276,9 @@ bool BackendBridge::importData(const QString &filePath)
     emit soundEnabledChanged();
     emit motionEnabledChanged();
     emit drawSettingsChanged();
+    emit genshinStateChanged();
+    emit genshinHistoryChanged();
+    emit genshinSettingsChanged();
     return true;
 }
 
@@ -2337,11 +3333,34 @@ QJsonObject BackendBridge::stateToJson() const
         roundState.append(QString::fromStdString(id));
     }
 
+    // 祈愿：保底对象 + 记录数组（与转盘 history 隔离）；备份/恢复必须完整往返。
+    QJsonObject genshinPity;
+    genshinPity.insert(QStringLiteral("pity5"), genshinPity_.pity5);
+    genshinPity.insert(QStringLiteral("pity4"), genshinPity_.pity4);
+    genshinPity.insert(QStringLiteral("guaranteedUP"), genshinPity_.guaranteedUP);
+    genshinPity.insert(QStringLiteral("radianceCounter"), genshinPity_.radianceCounter);
+    genshinPity.insert(QStringLiteral("totalPulls"), genshinPity_.totalPulls);
+
+    QJsonArray genshinHistory;
+    for (const GenshinHistoryEntry &record : genshinHistory_) {
+        QJsonObject entry;
+        entry.insert(QStringLiteral("time"), record.time);
+        entry.insert(QStringLiteral("name"), record.name);
+        entry.insert(QStringLiteral("rarity"), record.rarity);
+        entry.insert(QStringLiteral("isFeatured"), record.isFeatured);
+        entry.insert(QStringLiteral("isCapturingRadiance"), record.isCapturingRadiance);
+        entry.insert(QStringLiteral("pity5"), record.pity5);
+        entry.insert(QStringLiteral("pity4"), record.pity4);
+        genshinHistory.append(entry);
+    }
+
     QJsonObject root;
     root.insert(QStringLiteral("schemaVersion"), kSchemaVersion);
     root.insert(QStringLiteral("roster"), roster);
     root.insert(QStringLiteral("history"), history);
     root.insert(QStringLiteral("roundState"), roundState);
+    root.insert(QStringLiteral("genshinPity"), genshinPity);
+    root.insert(QStringLiteral("genshinHistory"), genshinHistory);
     root.insert(QStringLiteral("customWheels"), customWheels);
     root.insert(QStringLiteral("activeWheel"), activeWheelName_);
     root.insert(QStringLiteral("lastSelectedWheel"), lastSelectedWheel_);
@@ -2350,6 +3369,11 @@ QJsonObject BackendBridge::stateToJson() const
     root.insert(QStringLiteral("drawCount"), drawCount_);
     root.insert(QStringLiteral("drawStrategy"), static_cast<int>(drawStrategy_));
     root.insert(QStringLiteral("firstRunSeen"), firstRunSeen_);
+    root.insert(QStringLiteral("genshinModeEnabled"), genshinModeEnabled_);
+    root.insert(QStringLiteral("capturingRadianceEnabled"), capturingRadianceEnabled_);
+    root.insert(QStringLiteral("genshinDemoRadiance"), genshinDemoRadiance_);
+    root.insert(QStringLiteral("genshinQuality"), genshinQuality_);
+    root.insert(QStringLiteral("genshinFullTenPull"), genshinFullTenPull_);
     return root;
 }
 
@@ -2396,6 +3420,42 @@ void BackendBridge::applyData(const QJsonObject &root)
     }
     trimHistoryMemory();
 
+    // 祈愿：旧备份（v1.2.8 及以前）没有 genshinPity / genshinHistory → 重置为默认，不报错。
+    genshinPity_ = xieqian::core::GenshinPityState{};
+    {
+        const QJsonObject pity = root.value(QStringLiteral("genshinPity")).toObject();
+        if (!pity.isEmpty()) {
+            genshinPity_.pity5 = pity.value(QStringLiteral("pity5")).toInt(0);
+            genshinPity_.pity4 = pity.value(QStringLiteral("pity4")).toInt(0);
+            genshinPity_.guaranteedUP = pity.value(QStringLiteral("guaranteedUP")).toBool(false);
+            genshinPity_.radianceCounter = pity.value(QStringLiteral("radianceCounter")).toInt(0);
+            genshinPity_.totalPulls = pity.value(QStringLiteral("totalPulls")).toInt(0);
+            genshinPity_.normalize();
+        }
+    }
+    genshinHistory_.clear();
+    for (const QJsonValue &value : root.value(QStringLiteral("genshinHistory")).toArray()) {
+        const QJsonObject entry = value.toObject();
+        GenshinHistoryEntry record;
+        record.name = entry.value(QStringLiteral("name")).toString();
+        if (record.name.isEmpty()) {
+            continue;
+        }
+        record.time = entry.value(QStringLiteral("time")).toString();
+        if (record.time.isEmpty()) {
+            record.time = normalizedTimestamp();
+        }
+        const int rarity = entry.value(QStringLiteral("rarity")).toInt(3);
+        record.rarity = (rarity == 4 || rarity == 5) ? rarity : 3;
+        record.isFeatured = entry.value(QStringLiteral("isFeatured")).toBool(false);
+        record.isCapturingRadiance =
+            entry.value(QStringLiteral("isCapturingRadiance")).toBool(false);
+        record.pity5 = std::clamp(entry.value(QStringLiteral("pity5")).toInt(0), 0, 90);
+        record.pity4 = std::clamp(entry.value(QStringLiteral("pity4")).toInt(0), 0, 10);
+        genshinHistory_.push_back(std::move(record));
+    }
+    trimGenshinHistoryMemory();
+
     applyConfigDefaults();
     (void)applyConfigObject(root, true);
 
@@ -2418,5 +3478,6 @@ void BackendBridge::applyData(const QJsonObject &root)
 
     historyRewritePending_ = true;
     roundStateRewritePending_ = true;
+    genshinHistoryRewritePending_ = true;
     lastError_.clear();
 }

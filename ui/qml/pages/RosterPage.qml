@@ -7,11 +7,13 @@ import ".."
 import "../components"
 
 /*!
-    名单管理页 · V1.2.8「墨玉金签」。
-    - 顶部名单概览：总人数、启用 / 停用、分组数、平均权重全部由参与者实时派生
-    - 搜索 + 全部 / 启用 / 停用筛选；列表只读过滤后的 modelData，可安全复用行对象
-    - 每行：渐变描边头像、姓名、班级 chip、学号、权重 chip + 权重条、启用开关、删除
+    名单管理页 · V1.3.0「iOS 现代艺术 / Liquid Glass」。
+    - 浅色玻璃概览卡：总人数、启用 / 停用、分组数、平均权重全部由参与者实时派生
+    - 搜索 + 分段筛选（全部 / 启用 / 停用）；列表只读过滤后的 modelData，可安全复用行对象
+    - 每行：渐变描边头像（悬停微弹簧）、姓名、班级 chip、学号、权重 chip + 权重条、启用开关、删除
     - 保留导入名单、删除确认、空状态、导入 toast / watchdog 与 requestId 防串台
+    - 性能：ListView 动态 cacheBuffer（默认 500，滚动 / flick 中提升到 2000），
+      reuseItems: true；delegate 全部字段来自 modelData，无 index 残留状态
 */
 Item {
     id: page
@@ -267,6 +269,16 @@ Item {
         }
     }
 
+    // 筛选分段控件与 filterMode 双向同步：点击由 onSelected 写回 filterMode；
+    // 外部调用 setFilter / resetFilters 时通过 filterModeChanged 回写分段控件。
+    Connections {
+        target: page
+
+        function onFilterModeChanged() {
+            filterSeg.currentIndex = page.filterMode
+        }
+    }
+
     // 兜底看门狗：正常路径后端必定发完成信号；万一工作线程卡住，也不能让按钮永远停在「读取中…」
     Timer {
         id: importWatchdog
@@ -350,22 +362,18 @@ Item {
         }
 
         // ─────────────────────────────────────────────────────────
-        // 名单概览：深墨 hero + 鎏金标签 + 实时统计
+        // 名单概览：浅色玻璃卡 + 青玉徽记 + 实时统计
         // ─────────────────────────────────────────────────────────
-        Rectangle {
+        GlassPanel {
             id: overview
             anchors.top: header.bottom
             anchors.left: parent.left
             anchors.right: parent.right
-            height: 104
-            radius: 20
-            gradient: Theme.heroGradient
-            border.width: 1
-            border.color: Theme.withAlpha(Theme.gold, 0.42)
-            clip: true
+            padding: 18
+            radius: Theme.radiusCard
 
-            // 局部装饰：右侧同心金线 + 左下青玉弧，只画一次
-            Canvas {
+            // 局部装饰：右侧同心金线 + 左下青玉弧，只画一次；浅色底上保持极低透明度
+            backgroundData: Canvas {
                 id: overviewDecor
                 anchors.fill: parent
                 onWidthChanged: requestPaint()
@@ -384,8 +392,8 @@ Item {
                         ctx.beginPath()
                         ctx.arc(0, 0, 82 + ring * 34, 0, Math.PI * 2)
                         ctx.lineWidth = 1
-                        ctx.strokeStyle = ring === 0 ? "rgba(231,189,121,0.14)"
-                                                     : "rgba(231,189,121,0.06)"
+                        ctx.strokeStyle = ring === 0 ? "rgba(184,148,63,0.20)"
+                                                     : "rgba(184,148,63,0.09)"
                         ctx.stroke()
                     }
                     ctx.restore()
@@ -396,31 +404,46 @@ Item {
                         ctx.beginPath()
                         ctx.arc(0, 0, 64 + arc * 30, Math.PI * 1.25, Math.PI * 1.85)
                         ctx.lineWidth = 1
-                        ctx.strokeStyle = "rgba(47,145,124,0.16)"
+                        ctx.strokeStyle = "rgba(45,125,110,0.18)"
                         ctx.stroke()
                     }
                     ctx.restore()
                 }
             }
 
-            Row {
-                anchors.left: parent.left
-                anchors.leftMargin: 20
-                anchors.verticalCenter: parent.verticalCenter
+            RowLayout {
+                width: parent.width
+                height: 64
+                implicitHeight: 64
                 spacing: 12
 
+                // 青玉徽记
                 Rectangle {
-                    width: 46
-                    height: 46
-                    radius: 14
-                    color: Theme.withAlpha(Theme.goldBright, 0.14)
+                    Layout.alignment: Qt.AlignVCenter
+                    width: 48
+                    height: 48
+                    radius: 15
+                    gradient: Theme.primaryGradient
                     border.width: 1
                     border.color: Theme.withAlpha(Theme.goldBright, 0.55)
+
+                    Rectangle {
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.top: parent.top
+                        anchors.leftMargin: 7
+                        anchors.rightMargin: 7
+                        anchors.topMargin: 3
+                        height: 10
+                        radius: 5
+                        color: Theme.white
+                        opacity: 0.16
+                    }
 
                     Text {
                         anchors.centerIn: parent
                         text: "名"
-                        color: Theme.goldBright
+                        color: Theme.onHero
                         font.family: Theme.fontFamily
                         font.pixelSize: 20
                         font.weight: Font.Bold
@@ -428,87 +451,90 @@ Item {
                 }
 
                 Column {
-                    anchors.verticalCenter: parent.verticalCenter
+                    Layout.fillWidth: true
+                    Layout.alignment: Qt.AlignVCenter
                     spacing: 3
 
-                    Text {
-                        text: "名单概览"
-                        color: Theme.goldBright
-                        font.family: Theme.fontFamily
-                        font.pixelSize: Theme.fontMicro
-                        font.weight: Font.DemiBold
-                        font.letterSpacing: 1.6
+                    Row {
+                        spacing: 6
+
+                        Rectangle {
+                            width: 6
+                            height: 6
+                            radius: 3
+                            color: Theme.gold
+                            anchors.verticalCenter: parent.verticalCenter
+                        }
+
+                        Text {
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: "名单概览"
+                            color: Theme.goldText
+                            font.family: Theme.fontFamily
+                            font.pixelSize: Theme.fontMicro
+                            font.weight: Font.DemiBold
+                            font.letterSpacing: 1.8
+                        }
                     }
 
                     Text {
+                        width: parent.width
                         text: "共 " + page.totalCount + " 人"
-                        color: Theme.onHero
+                        color: Theme.textPrimary
                         font.family: Theme.fontFamily
                         font.pixelSize: 25
                         font.weight: Font.Bold
+                        elide: Text.ElideRight
                     }
 
                     Text {
+                        width: parent.width
                         text: page.drawnCount > 0
-                              ? "本轮已抽中 " + page.drawnCount + " 人"
+                              ? "本轮已抽中 " + page.drawnCount + " 人 · 所有改动即时保存到本机"
                               : "所有改动即时保存到本机"
-                        color: Theme.onHeroFaint
+                        color: Theme.textSecondary
                         font.family: Theme.fontFamily
                         font.pixelSize: Theme.fontMicro
+                        elide: Text.ElideRight
                     }
                 }
-            }
 
-            Row {
-                anchors.right: parent.right
-                anchors.rightMargin: 20
-                anchors.verticalCenter: parent.verticalCenter
-                height: 46
-                spacing: 0
+                Row {
+                    Layout.alignment: Qt.AlignVCenter
+                    height: 46
+                    spacing: 0
 
-                StatCell {
-                    cellWidth: 76
-                    value: String(page.enabledCount)
-                    label: "启用"
-                }
+                    StatCell {
+                        cellWidth: 72
+                        value: String(page.enabledCount)
+                        label: "启用"
+                        valueColor: Theme.primary
+                    }
 
-                Rectangle {
-                    width: 1
-                    height: 28
-                    anchors.verticalCenter: parent.verticalCenter
-                    color: Theme.withAlpha(Theme.onHero, 0.14)
-                }
+                    StatDivider {}
 
-                StatCell {
-                    cellWidth: 76
-                    value: String(page.disabledCount)
-                    label: "停用"
-                }
+                    StatCell {
+                        cellWidth: 72
+                        value: String(page.disabledCount)
+                        label: "停用"
+                    }
 
-                Rectangle {
-                    width: 1
-                    height: 28
-                    anchors.verticalCenter: parent.verticalCenter
-                    color: Theme.withAlpha(Theme.onHero, 0.14)
-                }
+                    StatDivider {}
 
-                StatCell {
-                    cellWidth: 76
-                    value: String(page.groupCount)
-                    label: "分组"
-                }
+                    StatCell {
+                        cellWidth: 72
+                        value: String(page.groupCount)
+                        label: "分组"
+                    }
 
-                Rectangle {
-                    width: 1
-                    height: 28
-                    anchors.verticalCenter: parent.verticalCenter
-                    color: Theme.withAlpha(Theme.onHero, 0.14)
-                }
+                    StatDivider {}
 
-                StatCell {
-                    cellWidth: 92
-                    value: page.avgWeightText
-                    label: "平均权重"
+                    StatCell {
+                        cellWidth: 92
+                        value: page.avgWeightText
+                        label: "平均权重"
+                        valueColor: Theme.goldText
+                    }
                 }
             }
         }
@@ -524,7 +550,7 @@ Item {
             anchors.left: parent.left
             anchors.right: parent.right
             height: 44
-            spacing: 10
+            spacing: 12
 
             Rectangle {
                 id: searchBox
@@ -544,6 +570,17 @@ Item {
                     }
                 }
 
+                // 搜索框顶部柔光，和玻璃卡保持同一材质语言
+                Rectangle {
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.top: parent.top
+                    anchors.leftMargin: 12
+                    anchors.rightMargin: 12
+                    height: 1
+                    color: Theme.withAlpha(Theme.white, 0.9)
+                }
+
                 Canvas {
                     id: searchIcon
                     width: 16
@@ -558,7 +595,7 @@ Item {
                     onPaint: {
                         var ctx = getContext("2d")
                         ctx.clearRect(0, 0, width, height)
-                        ctx.strokeStyle = "rgba(140,151,145,1)"
+                        ctx.strokeStyle = String(Theme.textTertiary)
                         ctx.lineWidth = 1.5
                         ctx.lineCap = "round"
                         ctx.beginPath()
@@ -644,42 +681,16 @@ Item {
                 }
             }
 
-            Rectangle {
-                Layout.preferredWidth: 268
-                Layout.preferredHeight: 44
-                radius: 14
-                color: Theme.surface
-                border.width: 1
-                border.color: Theme.hairline
-
-                RowLayout {
-                    anchors.fill: parent
-                    anchors.margins: 4
-                    spacing: 4
-
-                    FilterChip {
-                        Layout.fillWidth: true
-                        Layout.fillHeight: true
-                        label: "全部 " + page.totalCount
-                        active: page.filterMode === 0
-                        onClicked: page.setFilter(0)
-                    }
-
-                    FilterChip {
-                        Layout.fillWidth: true
-                        Layout.fillHeight: true
-                        label: "启用 " + page.enabledCount
-                        active: page.filterMode === 1
-                        onClicked: page.setFilter(1)
-                    }
-
-                    FilterChip {
-                        Layout.fillWidth: true
-                        Layout.fillHeight: true
-                        label: "停用 " + page.disabledCount
-                        active: page.filterMode === 2
-                        onClicked: page.setFilter(2)
-                    }
+            // iOS 分段筛选：点击写回 filterMode，外部变更由上方 Connections 回写
+            SegmentedControl {
+                id: filterSeg
+                Layout.alignment: Qt.AlignVCenter
+                Layout.preferredWidth: 288
+                Layout.preferredHeight: 36
+                options: ["全部 " + page.totalCount, "启用 " + page.enabledCount, "停用 " + page.disabledCount]
+                currentIndex: page.filterMode
+                onSelected: function(index) {
+                    page.setFilter(index)
                 }
             }
         }
@@ -701,7 +712,13 @@ Item {
                 visible: page.filteredParticipants.length > 0
                 clip: true
                 spacing: 10
-                cacheBuffer: 2000
+                // 动态缓存：静止时 500 控制内存，滚动 / flick 时提升到 2000 保证预取；
+                // 结束回到 500（不保留高缓存占用）。reuseItems 保持开启。
+                cacheBuffer: 500
+                onFlickStarted: cacheBuffer = 2000
+                onFlickEnded: cacheBuffer = 500
+                onMovementStarted: cacheBuffer = 2000
+                onMovementEnded: cacheBuffer = 500
                 boundsBehavior: Flickable.StopAtBounds
                 // delegate 全部字段都来自 modelData，无 index 残留状态，可安全复用行对象
                 reuseItems: true
@@ -719,7 +736,9 @@ Item {
                     radius: Theme.radiusListCard
                     color: rowHover.hovered ? Theme.surfaceHover : Theme.surface
                     border.width: 1
-                    border.color: rowHover.hovered ? Theme.borderStrong : Theme.hairline
+                    border.color: rowHover.hovered
+                                  ? Theme.withAlpha(Theme.primary, 0.32)
+                                  : Theme.hairline
                     opacity: modelData.enabled ? 1.0 : 0.72
 
                     Behavior on color {
@@ -747,6 +766,34 @@ Item {
                         id: rowHover
                     }
 
+                    // 悬停时左侧浮出青玉细条：不改变行高、不触发重排，千行滚动无额外开销
+                    Rectangle {
+                        width: 3
+                        height: 34
+                        radius: 1.5
+                        anchors.left: parent.left
+                        anchors.leftMargin: 7
+                        anchors.verticalCenter: parent.verticalCenter
+                        color: Theme.primary
+                        opacity: rowHover.hovered ? 1.0 : 0.0
+
+                        Behavior on opacity {
+                            OpacityAnimator {
+                                duration: Theme.durationFast
+                                easing.type: Easing.OutCubic
+                            }
+                        }
+                    }
+
+                    // 头像悬停微弹簧（1.0 ↔ 1.06）：只在悬停行运行，静止零开销
+                    SpringValue {
+                        id: avatarSpring
+                        target: rowHover.hovered ? 1.06 : 1.0
+                        response: Theme.springResponseList
+                        dampingFraction: Theme.springDampingList
+                        reduceMotion: backendBridge.motionEnabled === false
+                    }
+
                     RowLayout {
                         anchors.fill: parent
                         anchors.leftMargin: 14
@@ -758,6 +805,7 @@ Item {
                             size: 44
                             initial: modelData.initial
                             tone: modelData.avatarTone
+                            scale: avatarSpring.value
                         }
 
                         Column {
@@ -917,10 +965,11 @@ Item {
                             }
                         }
 
+                        // 原生 51×31 尺寸：不再用 46×28 的布局坑位裁切开关
                         IosSwitch {
                             Layout.alignment: Qt.AlignVCenter
-                            Layout.preferredWidth: 46
-                            Layout.preferredHeight: 28
+                            Layout.preferredWidth: 51
+                            Layout.preferredHeight: 31
                             checked: modelData.enabled
                             onToggled: function(value) {
                                 if (value !== modelData.enabled)
@@ -964,8 +1013,8 @@ Item {
                                     var ctx = getContext("2d")
                                     ctx.clearRect(0, 0, width, height)
                                     ctx.strokeStyle = removeMouse.containsMouse
-                                                     ? "rgba(189,71,54,1)"
-                                                     : "rgba(92,107,102,1)"
+                                                     ? String(Theme.cinnabar)
+                                                     : String(Theme.textTertiary)
                                     ctx.lineWidth = 1.5
                                     ctx.lineCap = "round"
                                     ctx.beginPath()
@@ -990,16 +1039,15 @@ Item {
                 }
             }
 
-            // 空状态：名单本身为空
-            Item {
+            // 空状态：名单本身为空（玻璃浮卡）
+            GlassPanel {
                 id: emptyState
                 anchors.centerIn: parent
                 width: Math.min(440, listArea.width - 40)
-                height: emptyColumn.implicitHeight
+                padding: 28
                 visible: page.totalCount === 0
 
                 Column {
-                    id: emptyColumn
                     width: parent.width
                     spacing: 0
 
@@ -1016,12 +1064,25 @@ Item {
                             anchors.fill: parent
                             anchors.margins: 8
                             radius: 18
-                            color: Theme.primarySoft
+                            gradient: Theme.primaryGradient
+
+                            Rectangle {
+                                anchors.left: parent.left
+                                anchors.right: parent.right
+                                anchors.top: parent.top
+                                anchors.leftMargin: 10
+                                anchors.rightMargin: 10
+                                anchors.topMargin: 4
+                                height: 10
+                                radius: 5
+                                color: Theme.white
+                                opacity: 0.18
+                            }
 
                             Text {
                                 anchors.centerIn: parent
                                 text: "名"
-                                color: Theme.primary
+                                color: Theme.onHero
                                 font.family: Theme.fontFamily
                                 font.pixelSize: 26
                                 font.weight: Font.Bold
@@ -1118,7 +1179,7 @@ Item {
                             ctx.beginPath()
                             ctx.arc(32, 32, 30, 0, Math.PI * 2)
                             ctx.fill()
-                            ctx.strokeStyle = "rgba(192,143,75,0.5)"
+                            ctx.strokeStyle = String(Theme.withAlpha(Theme.gold, 0.5))
                             ctx.lineWidth = 1
                             ctx.beginPath()
                             ctx.arc(32, 32, 30, 0, Math.PI * 2)
@@ -1175,7 +1236,7 @@ Item {
     }
 
     // ─────────────────────────────────────────────────────────────
-    // 移除成员确认
+    // 移除成员确认（玻璃弹窗）
     // ─────────────────────────────────────────────────────────────
     Dialog {
         id: removeDialog
@@ -1186,11 +1247,40 @@ Item {
         width: 400
         padding: 0
 
-        background: Rectangle {
-            radius: Theme.radiusDialog
-            color: Theme.surface
-            border.width: 1
-            border.color: Theme.withAlpha(Theme.gold, 0.38)
+        enter: Transition {
+            NumberAnimation {
+                property: "opacity"
+                from: 0.0
+                to: 1.0
+                duration: Theme.durationNormal
+                easing.type: Easing.OutCubic
+            }
+            NumberAnimation {
+                property: "scale"
+                from: 0.94
+                to: 1.0
+                duration: Theme.durationNormal
+                easing.type: Easing.OutCubic
+            }
+        }
+
+        exit: Transition {
+            NumberAnimation {
+                property: "opacity"
+                from: 1.0
+                to: 0.0
+                duration: Theme.durationFast
+                easing.type: Easing.OutCubic
+            }
+        }
+
+        background: Item {
+            GlassPanel {
+                anchors.fill: parent
+                radius: Theme.radiusDialog
+                strong: true
+                shadowStrength: 1.35
+            }
         }
 
         contentItem: Column {
@@ -1198,7 +1288,7 @@ Item {
 
             Item {
                 width: parent.width
-                height: 20
+                height: 22
 
                 Rectangle {
                     anchors.centerIn: parent
@@ -1215,9 +1305,9 @@ Item {
 
                 Rectangle {
                     anchors.centerIn: parent
-                    width: 42
-                    height: 42
-                    radius: 21
+                    width: 44
+                    height: 44
+                    radius: 22
                     color: Theme.dangerSoft
                     border.width: 1
                     border.color: Theme.withAlpha(Theme.cinnabar, 0.25)
@@ -1300,7 +1390,7 @@ Item {
         onAccepted: backendBridge.removeParticipant(page.removeTargetId)
     }
 
-    // 导入结果提示（成功/失败都由真实返回值决定）
+    // 导入结果提示（成功/失败都由真实返回值决定）；深墨胶囊浮在浅色画布上更醒目
     Rectangle {
         id: toast
 
@@ -1346,17 +1436,18 @@ Item {
         property int cellWidth: 76
         property string value: ""
         property string label: ""
+        property color valueColor: Theme.textPrimary
 
         width: cellWidth
-        spacing: 3
+        spacing: 4
 
         Text {
             width: parent.width
             horizontalAlignment: Text.AlignHCenter
             text: cell.value
-            color: Theme.onHero
+            color: cell.valueColor
             font.family: Theme.fontFamily
-            font.pixelSize: 19
+            font.pixelSize: 20
             font.weight: Font.Bold
             elide: Text.ElideRight
         }
@@ -1365,47 +1456,17 @@ Item {
             width: parent.width
             horizontalAlignment: Text.AlignHCenter
             text: cell.label
-            color: Theme.onHeroMuted
+            color: Theme.textTertiary
             font.family: Theme.fontFamily
             font.pixelSize: Theme.fontMicro
         }
     }
 
-    component FilterChip: Rectangle {
-        id: chip
-
-        property string label: ""
-        property bool active: false
-        signal clicked()
-
-        radius: 10
-        color: active
-               ? Theme.primary
-               : (chipMouse.containsMouse ? Theme.primarySoft : Theme.transparent)
-
-        Behavior on color {
-            ColorAnimation {
-                duration: Theme.durationFast
-                easing.type: Easing.OutCubic
-            }
-        }
-
-        Text {
-            anchors.centerIn: parent
-            text: chip.label
-            color: chip.active ? Theme.white : Theme.textSecondary
-            font.family: Theme.fontFamily
-            font.pixelSize: Theme.fontCaption
-            font.weight: chip.active ? Font.DemiBold : Font.Normal
-        }
-
-        MouseArea {
-            id: chipMouse
-            anchors.fill: parent
-            hoverEnabled: true
-            cursorShape: Qt.PointingHandCursor
-            onClicked: chip.clicked()
-        }
+    component StatDivider: Rectangle {
+        width: 1
+        height: 28
+        anchors.verticalCenter: parent ? parent.verticalCenter : undefined
+        color: Theme.divider
     }
 
     component InitialAvatar: Item {
@@ -1464,7 +1525,18 @@ Item {
         height: 44
         enabled: true
         opacity: enabled ? 1.0 : 0.45
-        scale: mouse.pressed && enabled ? 0.96 : 1.0
+
+        SpringValue {
+            id: pressSpring
+            target: mouse.pressed && button.enabled
+                    ? 0.96
+                    : (mouse.containsMouse && button.enabled ? 1.015 : 1.0)
+            response: Theme.springResponseButton
+            dampingFraction: Theme.springDampingButton
+            reduceMotion: backendBridge.motionEnabled === false
+        }
+
+        scale: pressSpring.value
 
         Behavior on opacity {
             NumberAnimation {
@@ -1473,11 +1545,17 @@ Item {
             }
         }
 
-        Behavior on scale {
-            ScaleAnimator {
-                duration: Theme.durationFast
-                easing.type: Easing.OutCubic
-            }
+        // 主按钮青玉柔影：轻浮在浅色画布上
+        Rectangle {
+            anchors.fill: parent
+            anchors.topMargin: 3
+            anchors.bottomMargin: -3
+            anchors.leftMargin: 2
+            anchors.rightMargin: 2
+            radius: Theme.radiusButton + 1
+            color: Theme.withAlpha(Theme.primaryPressed, 0.22)
+            visible: button.primary && button.enabled
+            z: -1
         }
 
         Rectangle {
@@ -1500,6 +1578,19 @@ Item {
                           : Theme.hairline
         }
 
+        // 顶部玻璃高光
+        Rectangle {
+            anchors.fill: parent
+            radius: Theme.radiusButton
+            gradient: Gradient {
+                orientation: Gradient.Vertical
+                GradientStop { position: 0.0; color: Qt.rgba(1, 1, 1, 0.22) }
+                GradientStop { position: 0.45; color: Qt.rgba(1, 1, 1, 0.04) }
+                GradientStop { position: 0.6; color: Qt.rgba(1, 1, 1, 0.0) }
+                GradientStop { position: 1.0; color: Qt.rgba(0, 0, 0, 0.08) }
+            }
+        }
+
         Rectangle {
             anchors.fill: parent
             radius: Theme.radiusButton
@@ -1509,7 +1600,7 @@ Item {
                      : 0.0
 
             Behavior on opacity {
-                NumberAnimation {
+                OpacityAnimator {
                     duration: Theme.durationFast
                     easing.type: Easing.OutCubic
                 }
@@ -1519,7 +1610,7 @@ Item {
         Text {
             anchors.centerIn: parent
             text: button.text
-            color: button.primary ? Theme.white : Theme.primary
+            color: button.primary ? Theme.onHero : Theme.primary
             font.family: Theme.fontFamily
             font.pixelSize: Theme.fontCaption
             font.weight: Font.DemiBold
@@ -1544,14 +1635,15 @@ Item {
         property bool destructive: false
         signal clicked()
 
-        scale: mouse.pressed ? 0.96 : 1.0
-
-        Behavior on scale {
-            ScaleAnimator {
-                duration: Theme.durationFast
-                easing.type: Easing.OutCubic
-            }
+        SpringValue {
+            id: pressSpring
+            target: mouse.pressed ? 0.96 : 1.0
+            response: Theme.springResponseButton
+            dampingFraction: Theme.springDampingButton
+            reduceMotion: backendBridge.motionEnabled === false
         }
+
+        scale: pressSpring.value
 
         Rectangle {
             anchors.fill: parent

@@ -15,6 +15,7 @@
 
 #include "storage_recovery.h"
 #include "xieqian/core/draw/draw_engine.h"
+#include "xieqian/core/draw/genshin_gacha.h"
 #include "xieqian/core/roster/roster.h"
 
 class QJsonObject;
@@ -39,6 +40,21 @@ class BackendBridge : public QObject
     Q_PROPERTY(bool storageReady READ storageReady NOTIFY storageReadyChanged)
     Q_PROPERTY(QString storageError READ storageError NOTIFY storageReadyChanged)
     Q_PROPERTY(QString databasePath READ databasePath NOTIFY databasePathChanged)
+    // ── 祈愿设置（config.json）──
+    Q_PROPERTY(bool genshinModeEnabled READ genshinModeEnabled WRITE setGenshinModeEnabled NOTIFY genshinSettingsChanged)
+    Q_PROPERTY(bool capturingRadianceEnabled READ capturingRadianceEnabled WRITE setCapturingRadianceEnabled NOTIFY genshinSettingsChanged)
+    Q_PROPERTY(bool genshinDemoRadiance READ genshinDemoRadiance WRITE setGenshinDemoRadiance NOTIFY genshinSettingsChanged)
+    Q_PROPERTY(int genshinQuality READ genshinQuality WRITE setGenshinQuality NOTIFY genshinSettingsChanged)
+    Q_PROPERTY(bool genshinFullTenPull READ genshinFullTenPull WRITE setGenshinFullTenPull NOTIFY genshinSettingsChanged)
+    // ── 祈愿保底状态（SQLite genshin_pity）──
+    Q_PROPERTY(int pity5 READ pity5 NOTIFY genshinStateChanged)
+    Q_PROPERTY(int pity4 READ pity4 NOTIFY genshinStateChanged)
+    Q_PROPERTY(bool guaranteedUP READ guaranteedUP NOTIFY genshinStateChanged)
+    Q_PROPERTY(int radianceCounter READ radianceCounter NOTIFY genshinStateChanged)
+    Q_PROPERTY(int genshinPulls READ genshinPulls NOTIFY genshinStateChanged)
+    // ── 流畅性：轻量 RSS 监控（15s 轮询，>300MB 发 memoryPressure）──
+    Q_PROPERTY(int processMemoryMb READ processMemoryMb NOTIFY memoryUpdated)
+    Q_PROPERTY(bool storageMaintenanceBusy READ storageMaintenanceBusy NOTIFY storageMaintenanceChanged)
 
 public:
     explicit BackendBridge(QObject *parent = nullptr);
@@ -78,6 +94,25 @@ public:
     // 只清除名单、历史与本轮防连抽状态；自定义转盘与偏好设置保留。
     Q_INVOKABLE void clearAllData();
 
+    // ── 祈愿（原神式，独立于转盘 / 名单 / 历史）──
+    // 每次祈愿在同一事务内写 genshin_pity + genshin_history；失败回滚内存状态并返回空列表，
+    // 存储不可用时保留内存状态并返回结果（只保留在内存中）。
+    Q_INVOKABLE QVariantList pullGenshinSingle();
+    Q_INVOKABLE QVariantList pullGenshinTen();
+    // 只清 pity5 / pity4 / guaranteedUP / radianceCounter；保留 totalPulls 与祈愿记录。
+    Q_INVOKABLE void resetGenshinPity();
+    Q_INVOKABLE QVariantList genshinHistory();  // 最近 100 条，倒序
+    Q_INVOKABLE void clearGenshinHistory();
+
+    // ── 流畅性：写冻结 / WAL 维护 / 异步历史 ──
+    // 转盘或祈愿动画期间冻结 saveState() 的 debounce 落盘与 WAL checkpoint，false 后立即补做。
+    Q_INVOKABLE void setWheelSpinning(bool spinning);
+    // 主动执行一次分级 checkpoint（8MB 阈值）；动画期间/事务中调用会被推迟并返回 false。
+    Q_INVOKABLE bool runStorageMaintenance();
+    Q_INVOKABLE qint64 walSizeBytes() const;
+    // 在工作线程把历史转成 QVariantList 后通过 historyReady 回主线程；getHistory() 保留兼容。
+    Q_INVOKABLE void requestHistory(const QString &requestId);
+
     // ── 首次启动 ──
     Q_INVOKABLE bool isFirstRun() const;
     Q_INVOKABLE void markFirstRunSeen();
@@ -106,6 +141,23 @@ public:
     bool storageReady() const;
     QString storageError() const;
     QString databasePath() const;
+    bool genshinModeEnabled() const;
+    void setGenshinModeEnabled(bool enabled);
+    bool capturingRadianceEnabled() const;
+    void setCapturingRadianceEnabled(bool enabled);
+    bool genshinDemoRadiance() const;
+    void setGenshinDemoRadiance(bool enabled);
+    int genshinQuality() const;
+    void setGenshinQuality(int quality);
+    bool genshinFullTenPull() const;
+    void setGenshinFullTenPull(bool enabled);
+    int pity5() const;
+    int pity4() const;
+    bool guaranteedUP() const;
+    int radianceCounter() const;
+    int genshinPulls() const;
+    int processMemoryMb() const;
+    bool storageMaintenanceBusy() const;
     // 启动自检发现数据库损坏并被隔离时返回旧库路径，供 main.cpp 弹窗告知用户。
     QString recoveredDatabasePath() const;
 
@@ -124,6 +176,14 @@ signals:
     void storageWriteFailed(const QString &reason);
     void storageRecovered(const QString &oldFile);
     void databasePathChanged();
+    void genshinResultReady(const QVariantList &items);
+    void genshinStateChanged();
+    void genshinSettingsChanged();
+    void genshinHistoryChanged();
+    void historyReady(const QString &requestId, const QVariantList &history);
+    void memoryUpdated();
+    void memoryPressure(int rssMb);
+    void storageMaintenanceChanged();
 
 private:
     // 单条历史即一次中奖记录；审计快照字段写在首条记录上（同批共享）。
@@ -147,6 +207,17 @@ private:
         QStringList options;
     };
 
+    // 一条祈愿记录；pity5 / pity4 记录该抽发生时的累计垫抽数（含本次，1..90 / 1..10）。
+    struct GenshinHistoryEntry {
+        QString time;
+        QString name;
+        int rarity = 3;
+        bool isFeatured = false;
+        bool isCapturingRadiance = false;
+        int pity5 = 0;
+        int pity4 = 0;
+    };
+
     // 抽签结果与审计
     QVariantList performRosterDraw(int requestedCount, bool single);
     QString performCustomWheelDraw(const QStringList &options);
@@ -163,7 +234,25 @@ private:
     bool pruneHistoryRows(QString &error);
     void trimHistoryMemory();
     void trimHistoryToRetention();
-    [[nodiscard]] QVariantMap historyToVariant(const HistoryEntry &entry) const;
+    [[nodiscard]] static QVariantMap historyToVariant(const HistoryEntry &entry);
+
+    // 祈愿：结果/记录转换与落库
+    QVariantList performGenshinPull(int requestedCount);
+    [[nodiscard]] QVector<GenshinHistoryEntry> buildGenshinHistoryEntries(
+        const xieqian::core::GenshinPityState &before,
+        const xieqian::core::GenshinPullOutcome &outcome) const;
+    [[nodiscard]] static QVariantMap genshinItemToVariant(const xieqian::core::GenshinItem &item);
+    [[nodiscard]] static QVariantMap genshinHistoryToVariant(const GenshinHistoryEntry &entry);
+    [[nodiscard]] QVariantList buildGenshinHistoryList(int limit) const;
+    bool upsertGenshinPityRow(const xieqian::core::GenshinPityState &state, QString &error);
+    bool insertGenshinHistoryRows(const QVector<GenshinHistoryEntry> &entries, QString &error);
+    bool pruneGenshinHistoryRows(QString &error);
+    void trimGenshinHistoryMemory();
+
+    // 流畅性：分级 WAL checkpoint / 内存监控
+    void noteWriteCommitted();
+    void scheduleStorageMaintenance();
+    void refreshMemoryUsage();
 
     // 权重
     [[nodiscard]] double effectiveWeight(const xieqian::core::Participant &participant) const;
@@ -195,7 +284,8 @@ private:
     void finishHealthCheck(const xieqian::storage::Health &health);
     [[nodiscard]] bool recoverFromCorruption(const QString &reason);
     [[nodiscard]] bool ensureWritableDataDirectory();
-    [[nodiscard]] bool readState();
+    // reloadConfig=false 用于启动健康检查：配置已在构造时预读，避免覆盖加载前用户改动。
+    [[nodiscard]] bool readState(bool reloadConfig = true);
     [[nodiscard]] bool writeState();
     // 把 JSON 状态写成一份独立的 SQLite 数据库，供恢复时覆盖 data.db。
     [[nodiscard]] bool buildDatabaseFromState(const QString &dbPath, const QJsonObject &root,
@@ -214,11 +304,17 @@ private:
     mutable bool rosterIndexDirty_ = true;
     QSqlDatabase database_;
     QTimer *saveTimer_ = nullptr;
+    QTimer *maintenanceTimer_ = nullptr;
+    QTimer *memoryTimer_ = nullptr;
     QFutureWatcher<xieqian::storage::Health> *healthWatcher_ = nullptr;
 
     QString dataDirectory_;
     std::vector<HistoryEntry> history_;
     std::vector<CustomWheel> customWheels_;
+    std::unique_ptr<xieqian::core::GenshinGachaStrategy> genshinGacha_;
+    std::unique_ptr<xieqian::core::RandomSource> genshinRandom_;
+    xieqian::core::GenshinPityState genshinPity_;
+    std::vector<GenshinHistoryEntry> genshinHistory_;
     QString activeWheelName_;
     QString lastSelectedWheel_;
     QString storageError_;
@@ -231,8 +327,34 @@ private:
     bool motionEnabled_ = true;
     bool firstRunSeen_ = false;
     bool storageReady_ = false;
+    // 磁盘名单/历史/祈愿/配置完成首次加载前，禁止以空内存回写数据库，也禁止抽奖/祈愿等写操作。
+    bool stateLoaded_ = false;
+    // 加载完成前收到 markFirstRunSeen()（欢迎弹窗），加载后补写，避免被 readState 覆盖。
+    bool pendingFirstRunSeen_ = false;
+    // 构造时已从 config.json 预读配置；损坏恢复时不再重读，保留加载窗口内的偏好改动。
+    bool configPreloaded_ = false;
     bool healthHandled_ = false;
     bool dirty_ = false;
     bool historyRewritePending_ = false;
     bool roundStateRewritePending_ = false;
+    bool genshinHistoryRewritePending_ = false;
+
+    // 祈愿设置（config.json 持久化）
+    bool genshinModeEnabled_ = true;
+    bool capturingRadianceEnabled_ = true;
+    bool genshinDemoRadiance_ = false;
+    int genshinQuality_ = 0;
+    bool genshinFullTenPull_ = false;
+
+    // 流畅性运行时状态
+    int processMemoryMb_ = 0;
+    bool memoryPressureActive_ = false;
+    bool wheelSpinning_ = false;
+    bool deferredSave_ = false;
+    bool storageMaintenanceBusy_ = false;
+    bool maintenancePending_ = false;
+    bool maintenanceScheduled_ = false;
+    bool transactionActive_ = false;
+    int writeTransactionCount_ = 0;
+    qint64 lastObservedWalBytes_ = 0;
 };

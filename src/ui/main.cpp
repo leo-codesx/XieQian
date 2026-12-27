@@ -11,6 +11,7 @@
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
 #include <QQuickWindow>
+#include <QSGRendererInterface>
 #include <QScreen>
 #include <QStandardPaths>
 #include <QThread>
@@ -22,7 +23,7 @@
 
 // CMakeLists.txt 通过 XIEQIAN_APP_VERSION 注入版本号；单独编译 main.cpp 时兜底
 #ifndef XIEQIAN_APP_VERSION
-#define XIEQIAN_APP_VERSION "1.2.8"
+#define XIEQIAN_APP_VERSION "1.3.0"
 #endif
 
 #ifdef Q_OS_WIN
@@ -311,6 +312,19 @@ void activateMainWindow(QQuickWindow *window)
 
 int main(int argc, char *argv[])
 {
+    // ── V1.3.0 渲染管线调优（iOS 现代艺术动效的底座）──
+    // 动画推进与场景图渲染分离到独立线程；尊重外部（QML Profiler/离屏测试）显式覆盖。
+    if (qEnvironmentVariableIsEmpty("QSG_RENDER_LOOP")) {
+        qputenv("QSG_RENDER_LOOP", "threaded");
+    }
+    // Windows 10/11 优先请求 Direct3D 11：批处理与驱动稳定性通常优于默认 OpenGL；
+    // Qt 在 D3D11 不可用时会自动回落，其它平台保持 Qt 自动选择。
+#ifdef Q_OS_WIN
+    QQuickWindow::setGraphicsApi(QSGRendererInterface::Direct3D11);
+#else
+    QQuickWindow::setGraphicsApi(QSGRendererInterface::Unknown);
+#endif
+
     // 高 DPI 下不做四舍五入，1px 边框与 16px 圆角才不会被缩放成 2px 或 0px
     QGuiApplication::setHighDpiScaleFactorRoundingPolicy(
         Qt::HighDpiScaleFactorRoundingPolicy::PassThrough);
@@ -422,12 +436,14 @@ int main(int argc, char *argv[])
     if (!backendBridge.recoveredDatabasePath().isEmpty()) {
         reportRecoveredDatabase(backendBridge.recoveredDatabasePath());
     }
-    // quick_check 超过主线程 200ms 等待上限时，恢复会稍后在事件循环里完成，
+    // quick_check 超过主线程 80ms 等待上限时，恢复会稍后在事件循环里完成，
     // 用信号再补一次提示（快路径下信号在构造期已发出，不会重复弹窗）。
     QObject::connect(&backendBridge, &BackendBridge::storageRecovered, &app,
                      reportRecoveredDatabase);
 
-    if (!backendBridge.storageReady()) {
+    // 慢启动时 storageReady 仍为 false 但 storageError 为空（正在后台 quick_check/首次加载），
+    // 不能误弹“初始化失败”模态框把主窗口加载堵住；只有真正带错误信息时才提示。
+    if (!backendBridge.storageReady() && !backendBridge.storageError().isEmpty()) {
         QMessageBox::warning(nullptr, QStringLiteral("撷签 · 数据存储"),
                              QStringLiteral("本地数据库初始化失败，本次运行的数据不会保存。\n\n%1")
                                  .arg(backendBridge.storageError()));
@@ -444,6 +460,15 @@ int main(int argc, char *argv[])
     }
 
     mainWindow = qobject_cast<QQuickWindow *>(engine.rootObjects().constFirst());
+
+    // 内存水位降级（P2）：常驻内存超过阈值时清理 QML 组件缓存，避免大名单/长历史
+    // 场景下内存持续膨胀；真正的业务数据不受影响，下次访问按需重新实例化。
+    QObject::connect(&backendBridge, &BackendBridge::memoryPressure, &engine,
+                     [&engine](int rssMb) {
+                         qWarning().noquote() << "[MEM] pressure | rssMb=" << rssMb
+                                              << "| trimComponentCache";
+                         engine.trimComponentCache();
+                     });
 
 #ifdef Q_OS_WIN
     if (mainWindow != nullptr) {
