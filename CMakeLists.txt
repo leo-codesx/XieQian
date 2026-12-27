@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(XieQian VERSION 1.2.7 LANGUAGES CXX)
+project(XieQian VERSION 1.2.8 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -15,18 +15,15 @@ endif()
 #   Quick / QuickControls2 / Qml —— QML 运行时
 #   Widgets        —— main.cpp 的 QApplication、QMessageBox 与后端 QFileDialog
 #   Multimedia     —— Main.qml 的 SoundEffect（转盘/中奖音效）
-#   Network        —— AiManager 的 HTTPS 请求与 QNetworkInformation 可达性
 #   Sql            —— SQLite 持久层（data.db 事务存储）
 #   Concurrent     —— 名单解析与启动 quick_check 放到工作线程
 #   Core5Compat    —— 可选：QTextCodec 的 GBK/GB18030 解码，缺失时回落 Win32 代码页
 find_package(Qt6 6.5 REQUIRED COMPONENTS
-             Quick QuickControls2 Qml Widgets Multimedia Network Sql Concurrent
+             Quick QuickControls2 Qml Widgets Multimedia Sql Concurrent
              OPTIONAL_COMPONENTS Core5Compat)
 qt_standard_project_setup()
 
-# qt_standard_project_setup() 只开 AUTOMOC 与 AUTOUIC；qml.qrc 必须靠 AUTORCC 才会被编译进资源，
-# 否则构建照样通过、运行期却找不到 qrc:/ui/qml/Main.qml。项目没有 .ui 文件，AUTOUIC 关掉省一趟扫描。
-set(CMAKE_AUTORCC ON)
+# 项目没有 .ui 文件，关掉 AUTOUIC 省一趟扫描
 set(CMAKE_AUTOUIC OFF)
 
 # 核心逻辑库：纯 C++，不链接任何 Qt 模块与平台 API
@@ -39,7 +36,7 @@ file(GLOB_RECURSE UI_SOURCES CONFIGURE_DEPENDS "src/ui/*.cpp" "src/ui/*.h")
 add_executable(XieQian WIN32 ${UI_SOURCES} ui/qml.qrc)
 target_link_libraries(XieQian PRIVATE xieqian_core
     Qt6::Quick Qt6::QuickControls2 Qt6::Qml Qt6::Widgets
-    Qt6::Multimedia Qt6::Network Qt6::Sql Qt6::Concurrent)
+    Qt6::Multimedia Qt6::Sql Qt6::Concurrent)
 
 # 版本号只在 CMakeLists.txt 维护，main.cpp 通过该宏读取，避免两处硬编码漂移
 target_compile_definitions(XieQian PRIVATE XIEQIAN_APP_VERSION="${PROJECT_VERSION}")
@@ -62,8 +59,14 @@ include(CTest)
 if(BUILD_TESTING)
     find_package(Catch2 3 REQUIRED)
     file(GLOB_RECURSE TEST_SOURCES CONFIGURE_DEPENDS "tests/*.cpp")
-    add_executable(xieqian_tests ${TEST_SOURCES} src/ui/storage_recovery.cpp)
-    target_link_libraries(xieqian_tests PRIVATE xieqian_core Qt6::Sql Qt6::Qml Catch2::Catch2WithMain)
+    add_executable(xieqian_tests ${TEST_SOURCES}
+        src/ui/storage_recovery.cpp
+        src/ui/storage_support.cpp
+        src/ui/backend_bridge.cpp
+        src/ui/backend_bridge.h
+        src/ui/text_decoder.cpp)
+    target_link_libraries(xieqian_tests PRIVATE xieqian_core
+        Qt6::Sql Qt6::Qml Qt6::Widgets Qt6::Concurrent Catch2::Catch2WithMain)
     target_include_directories(xieqian_tests PRIVATE src/ui)
     target_compile_definitions(xieqian_tests PRIVATE XIEQIAN_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
     include(Catch)

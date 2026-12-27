@@ -1,6 +1,6 @@
-﻿#define MyAppName "撷签"
+#define MyAppName "撷签"
 #define MyAppFullName "撷签 XieQian"
-#define MyAppVersion "1.2.7"
+#define MyAppVersion "1.2.8"
 #define MyAppPublisher "XieQian"
 #define MyAppExeName "XieQian.exe"
 
@@ -46,18 +46,11 @@ Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: 
 
 [Files]
 Source: "deploy\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: "*.pdb,*.ilk,*.exp,*.lib"
-; 机房防还原启动体系：配置脚本 + 隐藏壳启动器，随安装包一起部署到 {app}\scripts
-Source: "scripts\ConfigureDataPath.ps1"; DestDir: "{app}\scripts"; Flags: ignoreversion
-Source: "scripts\启动撷签.bat"; DestDir: "{app}\scripts"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\{#MyAppExeName}"
 Name: "{group}\卸载 {#MyAppName}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
-; 防还原启动：快捷方式以最小化方式拉起 BAT，BAT 内部再用隐藏 PowerShell 完成
-; 注册表校验 / 目录配置 / 启动，因此不会在桌面上驻留黑框。
-Name: "{group}\撷签（防还原启动）"; Filename: "{app}\scripts\启动撷签.bat"; WorkingDir: "{app}"; IconFilename: "{app}\{#MyAppExeName}"; Flags: runminimized
-Name: "{autodesktop}\撷签（防还原启动）"; Filename: "{app}\scripts\启动撷签.bat"; WorkingDir: "{app}"; IconFilename: "{app}\{#MyAppExeName}"; Flags: runminimized
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "运行 {#MyAppName}"; Flags: nowait postinstall skipifsilent
@@ -71,7 +64,7 @@ begin
   // 在“选择目标位置”页之后，新增“选择数据存储位置”页
   DataDirPage := CreateInputDirPage(wpSelectDir,
     '选择数据存储位置', '您希望将名单和历史记录保存在哪里？',
-    '若在带有还原卡的机房使用，请务必选择 D 盘或 E 盘等非系统盘，否则重启后名单将丢失。',
+    '默认保存在当前用户目录；如果电脑装有还原卡，建议改选 D 盘或 E 盘等非系统盘。',
     False, '');
   DataDirPage.Add('数据存储目录:');
   DataDirPage.Values[0] := ExpandConstant('{localappdata}\XieQian');

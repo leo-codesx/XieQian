@@ -7,11 +7,10 @@ import ".."
 import "../components"
 
 /*!
-    新建转盘页。
-    - 白色圆角卡片表单，四周 32px 留白
-    - 顶部“名单数据导入”区：CSV / TXT 与图片识别
-    - 动态选项列表：可增删选项（2–200 个）
-    - “保存并生成”后进入结果预览，可直接前往抽奖页
+    新建转盘页 · V1.2.8「墨玉金签」。
+    - 顶部深墨导入区：CSV / TXT 名单导入（后台线程解析 + watchdog + requestId 防串台）
+    - 名称与选项配置：2–200 个选项，可增删，重复 / 为空即时校验
+    - 「保存并生成」后进入成功预览，可一键前往抽奖；导入的名字可再询问加入名单
 */
 Item {
     id: page
@@ -23,14 +22,10 @@ Item {
     property var createdOptions: []
     property string errorMessage: ""
 
-    property bool ocrBusy: false
     // 文件解析在后台线程进行，期间禁止重复发起并给出状态提示
     property bool importBusy: false
     // 本次导入使用的 requestId：与 RosterPage 的 "roster" 区分开，避免完成信号串台
     readonly property string importRequestId: "addPage"
-    // 记录本次识别/导入的起始时间：取消按钮在极短时间内连点时不误中断刚发起的请求
-    property double ocrStartedAt: 0
-    property string ocrStatus: ""
     property string importMessage: ""
     property bool importFailed: false
     // 本次导入得到的完整条目（姓名/学号/班级），保存后可一并写入名单池
@@ -102,6 +97,7 @@ Item {
         })
     }
 
+    // 把导入的名字填进选项：先补空白行，再追加新行，已存在的名字不重复添加
     function appendNamesToOptions(names) {
         if (names === undefined || names === null)
             return 0
@@ -171,6 +167,8 @@ Item {
         page.createdName = name
         page.createdOptions = options
         page.errorMessage = ""
+        // 先归零再显示，避免二次保存时首帧闪出上一次的 1.0 透明度
+        successLayer.opacity = 0.0
         page.generated = true
         page.wheelCreated(name, options)
         successReveal.restart()
@@ -185,7 +183,7 @@ Item {
     }
 
     function importRosterFile() {
-        if (ocrBusy || importBusy)
+        if (importBusy)
             return
 
         var path = backendBridge.chooseRosterFilePath()
@@ -199,15 +197,15 @@ Item {
         backendBridge.requestRosterImport(path, page.importRequestId)
     }
 
-    function completeRosterImport(entries, error) {
+    function completeRosterImport(entries, errorText) {
         importWatchdog.stop()
         importBusy = false
 
         // 损坏 / 空文件与解析错误走同一条收尾：提示 + 复位 busy，绝不留在加载态
-        if (error.length > 0 || !entries || entries.length === 0) {
+        if (errorText.length > 0 || !entries || entries.length === 0) {
             importFailed = true
-            importMessage = error.length > 0
-                            ? "导入失败：" + error
+            importMessage = errorText.length > 0
+                            ? "导入失败：" + errorText
                             : "文件为空或格式错误，没有读到名字"
             return
         }
@@ -232,29 +230,9 @@ Item {
         var added = appendNamesToOptions(names)
         importedEntries = merged
         importFailed = false
-        importMessage = "已导入 " + added + " 个名字到选项"
-    }
-
-    function startImageImport() {
-        if (ocrBusy)
-            return
-
-        // 零信任：未配置 Key 时直接引导设置，连文件选择框都不弹，避免误解为已开始识别
-        if (!backendBridge.hasAIConfig()) {
-            aiKeyDialog.open()
-            return
-        }
-
-        var path = backendBridge.chooseRosterImagePath()
-        if (!path || path.length === 0)
-            return
-
-        importMessage = ""
-        importFailed = false
-        ocrBusy = true
-        ocrStartedAt = Date.now()
-        ocrStatus = "AI 正在分析数据结构..."
-        backendBridge.aiManager.ocrFromImage(path)
+        importMessage = added > 0
+                        ? "已导入 " + added + " 个名字到选项，保存后可选择加入名单"
+                        : "导入的名字已经在选项里了"
     }
 
     onVisibleChanged: {
@@ -262,52 +240,6 @@ Item {
             Qt.callLater(function() {
                 nameField.forceActiveFocus()
             })
-        }
-    }
-
-    Connections {
-        target: backendBridge.aiManager
-
-        function onOcrProgress(message) {
-            if (!page.ocrBusy)
-                return
-            page.ocrStatus = String(message)
-        }
-
-        function onOcrRosterReady(names) {
-            // 只处理本页发起的识别，避免其它页面/在途请求的结果串进来
-            if (!page.ocrBusy)
-                return
-            page.ocrBusy = false
-            page.ocrStatus = ""
-            // 空图片 / 乱码图片：不静默当成「已在选项中」，明确失败提示后结束 loading
-            if (!names || names.length === 0) {
-                page.importFailed = true
-                page.importMessage = "图片里没有识别到名字，换一张更清晰的截图试试"
-                return
-            }
-            page.importFailed = false
-            var added = page.appendNamesToOptions(names)
-            page.importMessage = added > 0
-                                 ? "已从图片识别 " + added + " 个名字，已追加到选项"
-                                 : "识别到的名字已在选项中"
-        }
-
-        function onOcrFailed(message) {
-            if (!page.ocrBusy)
-                return
-            page.ocrBusy = false
-            page.ocrStatus = ""
-            page.importFailed = true
-            page.importMessage = String(message)
-        }
-
-        function onTextAiKeyMissing() {
-            if (!page.ocrBusy)
-                return
-            page.ocrBusy = false
-            page.ocrStatus = ""
-            aiKeyDialog.open()
         }
     }
 
@@ -334,11 +266,6 @@ Item {
         }
     }
 
-    // 零信任：图片识别同样使用用户自己的 Key，未配置时只弹窗、不发请求
-    AiKeyDialog {
-        id: aiKeyDialog
-    }
-
     // ─────────────────────────────────────────────────────────────
     // 页面骨架
     // ─────────────────────────────────────────────────────────────
@@ -354,25 +281,48 @@ Item {
             anchors.right: parent.right
             height: 76
 
-            Column {
+            PageHeader {
                 anchors.left: parent.left
+                anchors.right: parent.right
                 anchors.bottom: parent.bottom
                 anchors.bottomMargin: 12
-                spacing: 2
+                horizontalPadding: 0
+                topPadding: 0
+                bottomPadding: 0
+                title: "添加"
+                subtitle: "给课堂、聚会或选择困难时刻，做一只专属签盘"
+            }
 
-                Text {
-                    text: "添加"
-                    color: Theme.textPrimary
-                    font.family: Theme.fontFamily
-                    font.pixelSize: Theme.fontLargeTitle
-                    font.weight: Font.Bold
+            Rectangle {
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                height: 30
+                width: offlineTagLabel.implicitWidth + 34
+                radius: 15
+                color: Theme.surface
+                border.width: 1
+                border.color: Theme.hairline
+
+                Rectangle {
+                    anchors.left: parent.left
+                    anchors.leftMargin: 12
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: 6
+                    height: 6
+                    radius: 3
+                    color: Theme.gold
                 }
 
                 Text {
-                    text: "给课堂、聚会或选择困难时刻，做一只专属签盘"
+                    id: offlineTagLabel
+                    anchors.left: parent.left
+                    anchors.leftMargin: 24
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: "离线可用 · 本地保存"
                     color: Theme.textSecondary
                     font.family: Theme.fontFamily
-                    font.pixelSize: Theme.fontBody
+                    font.pixelSize: Theme.fontMicro
+                    font.weight: Font.DemiBold
                 }
             }
         }
@@ -383,10 +333,10 @@ Item {
             anchors.left: parent.left
             anchors.right: parent.right
             anchors.bottom: parent.bottom
-            radius: Theme.radiusCard
+            radius: 22
             color: Theme.surface
             border.width: 1
-            border.color: Theme.separator
+            border.color: Theme.hairline
             clip: true
 
             // ── 表单态 ──
@@ -394,18 +344,17 @@ Item {
                 id: formLayer
                 anchors.fill: parent
                 visible: !page.generated
-                opacity: visible ? 1.0 : 0.0
 
                 Flickable {
                     id: formFlick
                     anchors.top: parent.top
-                    anchors.topMargin: 28
+                    anchors.topMargin: 20
                     anchors.left: parent.left
-                    anchors.leftMargin: 32
+                    anchors.leftMargin: 26
                     anchors.right: parent.right
-                    anchors.rightMargin: 24
+                    anchors.rightMargin: 18
                     anchors.bottom: actionBar.top
-                    anchors.bottomMargin: 16
+                    anchors.bottomMargin: 12
                     contentWidth: width
                     contentHeight: formColumn.height
                     clip: true
@@ -417,112 +366,247 @@ Item {
 
                     Column {
                         id: formColumn
-                        // 内容列再收窄 14px，删除按钮与右侧滚动条之间留出空隙
-                        width: Math.max(0, formFlick.width - 14)
+                        // 内容列再收窄一点，删除按钮与右侧滚动条之间留出空隙
+                        width: Math.max(0, formFlick.width - 10)
                         spacing: 0
 
-                        // ── 名单数据导入 ──
+                        // ── STEP 01：名单导入（深墨 hero） ──
                         Rectangle {
+                            id: importPanel
                             width: parent.width
-                            height: importColumn.implicitHeight + 32
-                            radius: Theme.radiusCard
-                            color: Theme.surfaceAlt
+                            height: importContent.implicitHeight + 30
+                            radius: 18
+                            gradient: Theme.heroGradient
                             border.width: 1
-                            border.color: Theme.separator
+                            border.color: Theme.withAlpha(Theme.gold, 0.42)
+                            clip: true
 
-                            Column {
-                                id: importColumn
+                            Canvas {
+                                id: importDecor
+                                anchors.fill: parent
+                                onWidthChanged: requestPaint()
+                                onHeightChanged: requestPaint()
+                                Component.onCompleted: requestPaint()
 
-                                x: 16
-                                y: 16
-                                width: parent.width - 32
+                                onPaint: {
+                                    if (width <= 0 || height <= 0)
+                                        return
+                                    var ctx = getContext("2d")
+                                    ctx.clearRect(0, 0, width, height)
+
+                                    ctx.save()
+                                    ctx.translate(width - 22, 6)
+                                    for (var ring = 0; ring < 3; ++ring) {
+                                        ctx.beginPath()
+                                        ctx.arc(0, 0, 84 + ring * 34, 0, Math.PI * 2)
+                                        ctx.lineWidth = 1
+                                        ctx.strokeStyle = ring === 0 ? "rgba(231,189,121,0.14)"
+                                                                     : "rgba(231,189,121,0.06)"
+                                        ctx.stroke()
+                                    }
+                                    ctx.restore()
+
+                                    ctx.save()
+                                    ctx.translate(0, height)
+                                    for (var arc = 0; arc < 2; ++arc) {
+                                        ctx.beginPath()
+                                        ctx.arc(0, 0, 70 + arc * 32, Math.PI * 1.25, Math.PI * 1.82)
+                                        ctx.lineWidth = 1
+                                        ctx.strokeStyle = "rgba(47,145,124,0.16)"
+                                        ctx.stroke()
+                                    }
+                                    ctx.restore()
+                                }
+                            }
+
+                            RowLayout {
+                                id: importContent
+                                x: 18
+                                y: 15
+                                width: parent.width - 36
                                 spacing: 10
 
-                                Text {
-                                    text: "导入数据"
-                                    color: Theme.textPrimary
-                                    font.family: Theme.fontFamily
-                                    font.pixelSize: Theme.fontBody
-                                    font.weight: Font.DemiBold
-                                }
-
-                                Text {
-                                    width: parent.width
-                                    text: "从 CSV / TXT 或一张截图取出名字，结果会追加到下面的选项"
-                                    color: Theme.textSecondary
-                                    font.family: Theme.fontFamily
-                                    font.pixelSize: Theme.fontCaption
-                                    wrapMode: Text.WordWrap
-                                }
-
                                 Row {
-                                    spacing: 10
+                                    Layout.alignment: Qt.AlignVCenter
+                                    spacing: 8
 
-                                    ImportButton {
-                                        width: 124
-                                        height: 38
-                                        text: page.importBusy ? "读取中…" : "导入"
-                                        primary: true
-                                        enabled: !page.ocrBusy && !page.importBusy
-                                        onClicked: page.importRosterFile()
-                                    }
+                                    Rectangle {
+                                        height: 20
+                                        width: stepOneLabel.implicitWidth + 16
+                                        radius: 10
+                                        color: Theme.withAlpha(Theme.goldBright, 0.14)
+                                        border.width: 1
+                                        border.color: Theme.withAlpha(Theme.goldBright, 0.5)
+                                        anchors.verticalCenter: parent.verticalCenter
 
-                                    ImportButton {
-                                        width: 124
-                                        height: 38
-                                        // 识别进行中时同一按钮变成「取消识别」，保持可点
-                                        text: page.ocrBusy ? "取消识别" : "图片导入"
-                                        enabled: page.ocrBusy || !page.importBusy
-                                        onClicked: {
-                                            // 连点防御：同一次双击的第二下不能把刚发起的识别立刻取消
-                                            if (page.ocrBusy) {
-                                                if (Date.now() - page.ocrStartedAt >= 800)
-                                                    backendBridge.aiManager.abort()
-                                            } else {
-                                                page.startImageImport()
-                                            }
+                                        Text {
+                                            id: stepOneLabel
+                                            anchors.centerIn: parent
+                                            text: "STEP 01"
+                                            color: Theme.goldBright
+                                            font.family: Theme.fontFamily
+                                            font.pixelSize: 10
+                                            font.weight: Font.DemiBold
+                                            font.letterSpacing: 1
                                         }
                                     }
+
+                                    Text {
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        text: "导入名单"
+                                        color: Theme.onHero
+                                        font.family: Theme.fontFamily
+                                        font.pixelSize: Theme.fontBody
+                                        font.weight: Font.DemiBold
+                                    }
+
+                                    Text {
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        text: "可选"
+                                        color: Theme.onHeroFaint
+                                        font.family: Theme.fontFamily
+                                        font.pixelSize: Theme.fontMicro
+                                    }
+
+                                    Text {
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        visible: !page.importBusy
+                                        text: "CSV / TXT · 自动识别姓名、学号、班级"
+                                        color: Theme.onHeroFaint
+                                        font.family: Theme.fontFamily
+                                        font.pixelSize: Theme.fontMicro
+                                    }
+
+                                    Text {
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        visible: page.importBusy
+                                        text: "正在读取文件…"
+                                        color: Theme.goldBright
+                                        font.family: Theme.fontFamily
+                                        font.pixelSize: Theme.fontMicro
+                                    }
                                 }
 
-                                Text {
-                                    width: parent.width
-                                    visible: page.ocrBusy
-                                    text: page.ocrStatus
-                                    color: Theme.primary
-                                    font.family: Theme.fontFamily
-                                    font.pixelSize: Theme.fontCaption
-                                    elide: Text.ElideRight
+                                Item { Layout.fillWidth: true }
+
+                                Rectangle {
+                                    visible: !page.importBusy && page.importedEntries.length > 0
+                                    Layout.alignment: Qt.AlignVCenter
+                                    Layout.preferredHeight: 26
+                                    Layout.preferredWidth: importedPillLabel.implicitWidth + 20
+                                    radius: 13
+                                    color: Theme.withAlpha(Theme.onHero, 0.10)
+                                    border.width: 1
+                                    border.color: Theme.withAlpha(Theme.goldBright, 0.35)
+
+                                    Text {
+                                        id: importedPillLabel
+                                        anchors.centerIn: parent
+                                        text: "已导入 " + page.importedEntries.length + " 条"
+                                        color: Theme.onHeroMuted
+                                        font.family: Theme.fontFamily
+                                        font.pixelSize: Theme.fontMicro
+                                        font.weight: Font.DemiBold
+                                    }
                                 }
 
-                                Text {
-                                    width: parent.width
-                                    visible: page.ocrBusy
-                                    text: "识别在后台进行，可随时点击「取消识别」中断"
-                                    color: Theme.textTertiary
-                                    font.family: Theme.fontFamily
-                                    font.pixelSize: Theme.fontMicro
-                                    wrapMode: Text.WordWrap
-                                }
+                                Item {
+                                    id: importButton
+                                    Layout.preferredWidth: 148
+                                    Layout.preferredHeight: 38
 
-                                Text {
-                                    width: parent.width
-                                    visible: !page.ocrBusy && page.importMessage.length > 0
-                                    text: page.importMessage
-                                    color: page.importFailed ? Theme.danger : Theme.textSecondary
-                                    font.family: Theme.fontFamily
-                                    font.pixelSize: Theme.fontCaption
-                                    wrapMode: Text.WordWrap
+                                    Rectangle {
+                                        anchors.fill: parent
+                                        radius: 12
+                                        gradient: Theme.goldGradient
+                                        border.width: 1
+                                        border.color: Theme.withAlpha(Theme.white, 0.35)
+                                        opacity: page.importBusy ? 0.55 : 1.0
+                                        scale: importMouse.pressed && !page.importBusy
+                                               ? 0.97
+                                               : (importMouse.containsMouse && !page.importBusy
+                                                  ? 1.02 : 1.0)
+
+                                        Behavior on scale {
+                                            ScaleAnimator {
+                                                duration: Theme.durationFast
+                                                easing.type: Easing.OutCubic
+                                            }
+                                        }
+
+                                        Text {
+                                            anchors.centerIn: parent
+                                            text: page.importBusy ? "读取中…" : "选择名单文件"
+                                            color: Theme.ink
+                                            font.family: Theme.fontFamily
+                                            font.pixelSize: Theme.fontCaption
+                                            font.weight: Font.DemiBold
+                                        }
+                                    }
+
+                                    MouseArea {
+                                        id: importMouse
+                                        anchors.fill: parent
+                                        hoverEnabled: true
+                                        enabled: !page.importBusy
+                                        cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
+                                        onClicked: page.importRosterFile()
+                                    }
                                 }
                             }
                         }
 
-                        Item { width: 1; height: 24 }
+                        // 导入结果提示（成功 / 失败都用真实结果）
+                        Item {
+                            width: parent.width
+                            height: page.importMessage.length > 0 && !page.importBusy ? 32 : 0
+                            visible: height > 0
 
-                        Row {
-                            spacing: 8
+                            Rectangle {
+                                anchors.fill: parent
+                                radius: 10
+                                color: page.importFailed ? Theme.dangerSoft : Theme.primarySoft
+                            }
+
+                            Rectangle {
+                                id: importStatusDot
+                                anchors.left: parent.left
+                                anchors.leftMargin: 12
+                                anchors.verticalCenter: parent.verticalCenter
+                                width: 6
+                                height: 6
+                                radius: 3
+                                color: page.importFailed ? Theme.danger : Theme.primary
+                            }
 
                             Text {
+                                anchors.left: importStatusDot.right
+                                anchors.leftMargin: 8
+                                anchors.right: parent.right
+                                anchors.rightMargin: 12
+                                anchors.verticalCenter: parent.verticalCenter
+                                text: page.importMessage
+                                color: page.importFailed ? Theme.danger : Theme.primary
+                                font.family: Theme.fontFamily
+                                font.pixelSize: Theme.fontCaption
+                                elide: Text.ElideRight
+                            }
+                        }
+
+                        Item { width: 1; height: 14 }
+
+                        // ── STEP 02：转盘名称 ──
+                        Row {
+                            height: 22
+                            spacing: 8
+
+                            StepBadge {
+                                label: "02"
+                                anchors.verticalCenter: parent.verticalCenter
+                            }
+
+                            Text {
+                                anchors.verticalCenter: parent.verticalCenter
                                 text: "转盘名称"
                                 color: Theme.textPrimary
                                 font.family: Theme.fontFamily
@@ -531,12 +615,14 @@ Item {
                             }
 
                             Rectangle {
-                                width: 34
+                                anchors.verticalCenter: parent.verticalCenter
                                 height: 20
+                                width: requiredLabel.implicitWidth + 14
                                 radius: 6
                                 color: Theme.primarySoft
 
                                 Text {
+                                    id: requiredLabel
                                     anchors.centerIn: parent
                                     text: "必填"
                                     color: Theme.primary
@@ -547,12 +633,12 @@ Item {
                             }
                         }
 
-                        Item { width: 1; height: 10 }
+                        Item { width: 1; height: 8 }
 
                         TextField {
                             id: nameField
                             width: parent.width
-                            height: 50
+                            height: 48
                             leftPadding: 16
                             rightPadding: 16
                             placeholderText: "例如：今天吃什么"
@@ -570,13 +656,20 @@ Item {
                             onTextEdited: page.errorMessage = ""
                         }
 
-                        Item { width: 1; height: 24 }
+                        Item { width: 1; height: 14 }
 
+                        // ── STEP 03：选项 ──
                         RowLayout {
                             width: parent.width
                             spacing: 8
 
+                            StepBadge {
+                                label: "03"
+                                Layout.alignment: Qt.AlignVCenter
+                            }
+
                             Text {
+                                Layout.alignment: Qt.AlignVCenter
                                 text: "选项"
                                 color: Theme.textPrimary
                                 font.family: Theme.fontFamily
@@ -588,8 +681,6 @@ Item {
                                 Layout.alignment: Qt.AlignVCenter
                                 Layout.preferredWidth: optionCountText.implicitWidth + 18
                                 Layout.preferredHeight: 22
-                                width: optionCountText.implicitWidth + 18
-                                height: 22
                                 radius: 11
                                 color: Theme.primarySoft
 
@@ -611,16 +702,16 @@ Item {
                                 text: "至少 " + page.minOptions + " 个，最多 " + page.maxOptions + " 个"
                                 color: Theme.textSecondary
                                 font.family: Theme.fontFamily
-                                font.pixelSize: Theme.fontBody
+                                font.pixelSize: Theme.fontCaption
                             }
                         }
 
-                        Item { width: 1; height: 12 }
+                        Item { width: 1; height: 8 }
 
                         Column {
                             id: optionList
                             width: parent.width
-                            spacing: 10
+                            spacing: 8
 
                             Repeater {
                                 id: optionRepeater
@@ -630,23 +721,25 @@ Item {
                                     id: optionRow
 
                                     width: optionList.width
-                                    height: 50
+                                    height: 48
 
                                     property alias field: optionField
 
                                     Rectangle {
                                         id: indexBadge
-                                        width: 28
-                                        height: 28
+                                        width: 26
+                                        height: 26
                                         radius: 9
                                         anchors.left: parent.left
                                         anchors.verticalCenter: parent.verticalCenter
-                                        color: Theme.primarySoft
+                                        color: Theme.goldSoft
+                                        border.width: 1
+                                        border.color: Theme.withAlpha(Theme.gold, 0.32)
 
                                         Text {
                                             anchors.centerIn: parent
                                             text: index + 1
-                                            color: Theme.primary
+                                            color: Theme.textPrimary
                                             font.family: Theme.fontFamily
                                             font.pixelSize: 11
                                             font.weight: Font.DemiBold
@@ -660,7 +753,7 @@ Item {
                                         anchors.right: removeButton.left
                                         anchors.rightMargin: 10
                                         anchors.verticalCenter: parent.verticalCenter
-                                        height: 46
+                                        height: 44
                                         text: model.text
                                         placeholderText: "选项 " + (index + 1) + "，例如：" + page.sampleFor(index)
                                         placeholderTextColor: Theme.textTertiary
@@ -682,15 +775,15 @@ Item {
 
                                     Item {
                                         id: removeButton
-                                        width: optionModel.count > page.minOptions ? 32 : 0
-                                        height: 32
+                                        width: optionModel.count > page.minOptions ? 30 : 0
+                                        height: 30
                                         anchors.right: parent.right
                                         anchors.verticalCenter: parent.verticalCenter
                                         visible: optionModel.count > page.minOptions
 
                                         Rectangle {
                                             anchors.fill: parent
-                                            radius: 9
+                                            radius: 10
                                             color: removeMouse.containsMouse
                                                    ? Theme.dangerSoft
                                                    : Theme.transparent
@@ -704,6 +797,7 @@ Item {
                                         }
 
                                         Canvas {
+                                            id: removeIcon
                                             width: 14
                                             height: 14
                                             anchors.centerIn: parent
@@ -716,8 +810,8 @@ Item {
                                                 var ctx = getContext("2d")
                                                 ctx.clearRect(0, 0, width, height)
                                                 ctx.strokeStyle = removeMouse.containsMouse
-                                                                 ? String(Theme.danger)
-                                                                 : String(Theme.textSecondary)
+                                                                 ? "rgba(189,71,54,1)"
+                                                                 : "rgba(92,107,102,1)"
                                                 ctx.lineWidth = 1.5
                                                 ctx.lineCap = "round"
                                                 ctx.beginPath()
@@ -734,6 +828,7 @@ Item {
                                             anchors.fill: parent
                                             hoverEnabled: true
                                             cursorShape: Qt.PointingHandCursor
+                                            onContainsMouseChanged: removeIcon.requestPaint()
                                             onClicked: page.removeOption(index)
                                         }
                                     }
@@ -741,13 +836,13 @@ Item {
                             }
                         }
 
-                        Item { width: 1; height: 12 }
+                        Item { width: 1; height: 8 }
 
                         Rectangle {
                             id: addButton
                             width: parent.width
-                            height: 46
-                            radius: 10
+                            height: 44
+                            radius: 12
                             color: addMouse.containsMouse && optionModel.count < page.maxOptions
                                    ? Theme.primarySoft
                                    : Theme.surfaceAlt
@@ -767,8 +862,15 @@ Item {
                                 }
                             }
 
+                            Behavior on border.color {
+                                ColorAnimation {
+                                    duration: Theme.durationFast
+                                    easing.type: Easing.OutCubic
+                                }
+                            }
+
                             Behavior on scale {
-                                NumberAnimation {
+                                ScaleAnimator {
                                     duration: Theme.durationFast
                                     easing.type: Easing.OutCubic
                                 }
@@ -797,19 +899,8 @@ Item {
                             }
                         }
 
-                        Item { width: 1; height: 14 }
+                        Item { width: 1; height: 8 }
 
-                        Text {
-                            width: parent.width
-                            text: page.errorMessage
-                            visible: text.length > 0
-                            color: Theme.danger
-                            font.family: Theme.fontFamily
-                            font.pixelSize: Theme.fontCaption
-                            wrapMode: Text.WordWrap
-                        }
-
-                        Item { width: 1; height: 4 }
                     }
                 }
 
@@ -818,7 +909,7 @@ Item {
                     anchors.left: parent.left
                     anchors.right: parent.right
                     anchors.bottom: parent.bottom
-                    height: 88
+                    height: 82
                     color: Theme.surface
 
                     Rectangle {
@@ -829,22 +920,53 @@ Item {
                         color: Theme.separator
                     }
 
-                    Text {
+                    Rectangle {
                         anchors.left: parent.left
-                        anchors.leftMargin: 32
+                        anchors.leftMargin: 28
                         anchors.verticalCenter: parent.verticalCenter
-                        text: "保存后马上就能转"
-                        color: Theme.textSecondary
-                        font.family: Theme.fontFamily
-                        font.pixelSize: Theme.fontBody
+                        width: 3
+                        height: 30
+                        radius: 1.5
+                        gradient: Theme.goldGradient
+                    }
+
+                    Column {
+                        anchors.left: parent.left
+                        anchors.leftMargin: 41
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: parent.width - 41 - 208 - 28 - 16
+                        spacing: 3
+
+                        Text {
+                            width: parent.width
+                            text: page.errorMessage.length > 0 ? "还不能保存" : "保存后马上就能转"
+                            color: page.errorMessage.length > 0
+                                   ? Theme.danger : Theme.textPrimary
+                            font.family: Theme.fontFamily
+                            font.pixelSize: 13
+                            font.weight: Font.DemiBold
+                            elide: Text.ElideRight
+                        }
+
+                        Text {
+                            width: parent.width
+                            text: page.errorMessage.length > 0
+                                  ? page.errorMessage
+                                  : "导入的名字保存后可选择加入名单"
+                            color: page.errorMessage.length > 0
+                                   ? Theme.danger : Theme.textSecondary
+                            font.family: Theme.fontFamily
+                            font.pixelSize: Theme.fontMicro
+                            elide: Text.ElideRight
+                        }
                     }
 
                     PrimaryButton {
                         anchors.right: parent.right
-                        anchors.rightMargin: 32
+                        anchors.rightMargin: 28
                         anchors.verticalCenter: parent.verticalCenter
                         width: 208
-                        height: 50
+                        height: 48
                         text: "保存并生成"
                         onClicked: page.saveWheel()
                     }
@@ -862,7 +984,7 @@ Item {
                     id: successFlick
                     anchors.fill: parent
                     contentWidth: width
-                    contentHeight: successColumn.height + 64
+                    contentHeight: successColumn.height + 56
                     clip: true
                     boundsBehavior: Flickable.StopAtBounds
 
@@ -872,34 +994,46 @@ Item {
 
                     Column {
                         id: successColumn
-                        width: Math.max(0, Math.min(520, successFlick.width - 64))
+                        width: Math.max(0, Math.min(660, successFlick.width - 56))
                         x: (successFlick.width - width) / 2
-                        y: 32
+                        y: 26
                         spacing: 0
 
                         Item {
                             width: parent.width
-                            height: 60
+                            height: 62
 
                             Rectangle {
                                 anchors.centerIn: parent
-                                width: 60
-                                height: 60
-                                radius: 30
-                                color: Theme.successSoft
+                                width: 62
+                                height: 62
+                                radius: 31
+                                color: Theme.primarySoft
+                                border.width: 1
+                                border.color: Theme.withAlpha(Theme.gold, 0.5)
+                            }
+
+                            Rectangle {
+                                anchors.centerIn: parent
+                                width: 46
+                                height: 46
+                                radius: 23
+                                gradient: Theme.primaryGradient
+                                border.width: 1
+                                border.color: Theme.withAlpha(Theme.white, 0.35)
 
                                 Text {
                                     anchors.centerIn: parent
                                     text: "✓"
-                                    color: Theme.success
+                                    color: Theme.white
                                     font.family: Theme.fontFamily
-                                    font.pixelSize: 26
+                                    font.pixelSize: 22
                                     font.weight: Font.DemiBold
                                 }
                             }
                         }
 
-                        Item { width: 1; height: 14 }
+                        Item { width: 1; height: 10 }
 
                         Text {
                             width: parent.width
@@ -911,7 +1045,7 @@ Item {
                             font.weight: Font.Bold
                         }
 
-                        Item { width: 1; height: 6 }
+                        Item { width: 1; height: 4 }
 
                         Text {
                             width: parent.width
@@ -923,85 +1057,115 @@ Item {
                             elide: Text.ElideRight
                         }
 
-                        Item { width: 1; height: 18 }
+                        Item { width: 1; height: 16 }
 
-                        Item {
-                            width: parent.width
-                            height: 250
+                        // 左轮盘预览 + 右选项摘要与操作，1000×680 下也能一屏看完
+                        Row {
+                            x: (parent.width - width) / 2
+                            spacing: 26
 
-                            WheelPreview {
-                                anchors.centerIn: parent
-                                width: 240
-                                height: 240
-                                labels: page.createdOptions
+                            Item {
+                                width: 208
+                                height: 208
+
+                                WheelPreview {
+                                    anchors.centerIn: parent
+                                    width: 200
+                                    height: 200
+                                    labels: page.createdOptions
+                                }
                             }
-                        }
 
-                        Item { width: 1; height: 18 }
+                            Column {
+                                anchors.verticalCenter: parent.verticalCenter
+                                width: 300
+                                spacing: 12
 
-                        Text {
-                            width: parent.width
-                            text: "包含 " + page.createdOptions.length + " 个选项"
-                            color: Theme.textSecondary
-                            font.family: Theme.fontFamily
-                            font.pixelSize: Theme.fontBody
-                            font.weight: Font.DemiBold
-                        }
-
-                        Item { width: 1; height: 8 }
-
-                        Flow {
-                            width: parent.width
-                            spacing: 8
-
-                            Repeater {
-                                model: page.createdOptions
-
-                                delegate: Rectangle {
-                                    height: 28
-                                    width: optionChipText.implicitWidth + 20
-                                    radius: 14
+                                Rectangle {
+                                    width: parent.width
+                                    height: summaryColumn.implicitHeight + 28
+                                    radius: 16
                                     color: Theme.surfaceAlt
                                     border.width: 1
-                                    border.color: Theme.border
+                                    border.color: Theme.hairline
 
-                                    Text {
-                                        id: optionChipText
-                                        anchors.centerIn: parent
-                                        text: modelData
-                                        color: Theme.textPrimary
-                                        font.family: Theme.fontFamily
-                                        font.pixelSize: Theme.fontCaption
+                                    Column {
+                                        id: summaryColumn
+                                        x: 16
+                                        y: 14
+                                        width: parent.width - 32
+                                        spacing: 10
+
+                                        Row {
+                                            spacing: 8
+
+                                            Rectangle {
+                                                anchors.verticalCenter: parent.verticalCenter
+                                                width: 14
+                                                height: 2
+                                                radius: 1
+                                                color: Theme.gold
+                                            }
+
+                                            Text {
+                                                text: "包含 " + page.createdOptions.length + " 个选项"
+                                                color: Theme.textPrimary
+                                                font.family: Theme.fontFamily
+                                                font.pixelSize: 13
+                                                font.weight: Font.DemiBold
+                                            }
+                                        }
+
+                                        Flow {
+                                            width: parent.width
+                                            spacing: 8
+
+                                            Repeater {
+                                                model: page.createdOptions
+
+                                                delegate: Rectangle {
+                                                    height: 26
+                                                    width: optionChipText.implicitWidth + 18
+                                                    radius: 13
+                                                    color: Theme.surface
+                                                    border.width: 1
+                                                    border.color: Theme.border
+
+                                                    Text {
+                                                        id: optionChipText
+                                                        anchors.centerIn: parent
+                                                        text: modelData
+                                                        color: Theme.textPrimary
+                                                        font.family: Theme.fontFamily
+                                                        font.pixelSize: Theme.fontCaption
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                Row {
+                                    spacing: 12
+
+                                    GhostButton {
+                                        width: 130
+                                        height: 44
+                                        text: "再建一个"
+                                        onClicked: page.resetForm()
+                                    }
+
+                                    PrimaryButton {
+                                        width: 158
+                                        height: 44
+                                        text: "去转一次"
+                                        onClicked: page.goDraw()
                                     }
                                 }
                             }
                         }
 
-                        Item { width: 1; height: 24 }
-
-                        Item {
-                            width: parent.width
-                            height: 48
-
-                            Row {
-                                anchors.centerIn: parent
-                                spacing: 12
-
-                                GhostButton {
-                                    width: 118
-                                    height: 48
-                                    text: "再建一个"
-                                    onClicked: page.resetForm()
-                                }
-
-                                PrimaryButton {
-                                    width: 156
-                                    height: 48
-                                    text: "去转一次"
-                                    onClicked: page.goDraw()
-                                }
-                            }
-                        }
+                        Item { width: 1; height: 22 }
                     }
                 }
             }
@@ -1019,49 +1183,103 @@ Item {
         parent: Overlay.overlay
         anchors.centerIn: parent
         modal: true
-        width: 400
-        padding: 24
+        width: 420
+        padding: 0
 
         background: Rectangle {
-            radius: Theme.radiusCard
+            radius: Theme.radiusDialog
             color: Theme.surface
             border.width: 1
-            border.color: Theme.separator
+            border.color: Theme.withAlpha(Theme.gold, 0.38)
         }
 
         contentItem: Column {
-            width: 352
-            spacing: 14
+            width: 420
+
+            Item {
+                width: parent.width
+                height: 20
+
+                Rectangle {
+                    anchors.centerIn: parent
+                    width: 36
+                    height: 4
+                    radius: 2
+                    gradient: Theme.goldGradient
+                }
+            }
+
+            Item {
+                width: parent.width
+                height: 44
+
+                Rectangle {
+                    anchors.centerIn: parent
+                    width: 42
+                    height: 42
+                    radius: 21
+                    color: Theme.primarySoft
+                    border.width: 1
+                    border.color: Theme.withAlpha(Theme.gold, 0.45)
+
+                    Text {
+                        anchors.centerIn: parent
+                        text: "名"
+                        color: Theme.primary
+                        font.family: Theme.fontFamily
+                        font.pixelSize: 16
+                        font.weight: Font.Bold
+                    }
+                }
+            }
+
+            Item { width: 1; height: 10 }
 
             Text {
-                width: parent.width
+                x: 24
+                width: parent.width - 48
+                horizontalAlignment: Text.AlignHCenter
                 text: "转盘「" + page.createdName + "」已保存"
                 color: Theme.textPrimary
                 font.family: Theme.fontFamily
-                font.pixelSize: Theme.fontH2
+                font.pixelSize: 17
                 font.weight: Font.DemiBold
                 elide: Text.ElideRight
             }
 
+            Item { width: 1; height: 8 }
+
             Text {
-                width: parent.width
+                x: 24
+                width: parent.width - 48
+                horizontalAlignment: Text.AlignHCenter
                 text: "还有 " + page.importedEntries.length + " 个导入的名字，要一起加入名单吗？"
                 color: Theme.textSecondary
                 font.family: Theme.fontFamily
                 font.pixelSize: Theme.fontBody
                 wrapMode: Text.WordWrap
-                lineHeight: 1.35
+                lineHeight: 1.4
             }
 
+            Item { width: 1; height: 16 }
+
             Rectangle {
-                width: parent.width
-                height: 46
-                radius: 10
+                x: 24
+                width: parent.width - 48
+                height: 48
+                radius: 12
                 color: rosterCheckMouse.containsMouse ? Theme.primarySoft : Theme.surfaceAlt
                 border.width: 1
                 border.color: rosterDialog.addToRoster
-                              ? Theme.withAlpha(Theme.primary, 0.32)
-                              : Theme.withAlpha(Theme.maskBase, 0.05)
+                              ? Theme.withAlpha(Theme.primary, 0.4)
+                              : Theme.hairline
+
+                Behavior on color {
+                    ColorAnimation {
+                        duration: Theme.durationFast
+                        easing.type: Easing.OutCubic
+                    }
+                }
 
                 Row {
                     anchors.left: parent.left
@@ -1077,7 +1295,7 @@ Item {
                         border.width: 1
                         border.color: rosterDialog.addToRoster
                                       ? Theme.primary
-                                      : Theme.withAlpha(Theme.maskBase, 0.18)
+                                      : Theme.borderStrong
 
                         Text {
                             anchors.centerIn: parent
@@ -1107,29 +1325,38 @@ Item {
                 }
             }
 
-            Item {
+            Item { width: 1; height: 18 }
+
+            Rectangle {
                 width: parent.width
-                height: 40
+                height: 1
+                color: Theme.separator
+            }
 
-                Row {
-                    anchors.right: parent.right
+            Row {
+                width: parent.width
+                height: 52
+
+                DialogActionButton {
+                    width: parent.width / 2
                     height: parent.height
-                    spacing: 10
+                    label: "暂不"
+                    onClicked: rosterDialog.reject()
+                }
 
-                    ImportButton {
-                        width: 92
-                        height: 40
-                        text: "暂不"
-                        onClicked: rosterDialog.reject()
-                    }
+                Rectangle {
+                    width: 1
+                    height: 28
+                    anchors.verticalCenter: parent.verticalCenter
+                    color: Theme.separator
+                }
 
-                    ImportButton {
-                        width: 104
-                        height: 40
-                        text: "确定"
-                        primary: true
-                        onClicked: rosterDialog.accept()
-                    }
+                DialogActionButton {
+                    width: parent.width / 2 - 1
+                    height: parent.height
+                    label: "加入名单"
+                    strong: true
+                    onClicked: rosterDialog.accept()
                 }
             }
         }
@@ -1158,7 +1385,6 @@ Item {
     }
 
     // 抖动：点击「保存并生成」校验失败时启动，只动 nameField.x 一个属性。
-    // 改成 XAnimator 后在渲染线程执行；from 明确写出，避免 Animator 不写回中间值导致分段起点取错。
     SequentialAnimation {
         id: nameShake
 
@@ -1195,8 +1421,7 @@ Item {
         }
     }
 
-    // 成功态揭示：点击保存成功后启动，分别只动 successLayer.opacity 与 successColumn.y，
-    // 两个子动画都是 Animator，ParallelAnimation 整体走渲染线程；没有绑定读这两个属性的中间值。
+    // 成功态揭示：分别只动 successLayer.opacity 与 successColumn.y，没有绑定读中间值
     ParallelAnimation {
         id: successReveal
 
@@ -1210,97 +1435,36 @@ Item {
 
         YAnimator {
             target: successColumn
-            from: 42
-            to: 32
+            from: 44
+            to: 26
             duration: 300
             easing.type: Easing.OutCubic
         }
     }
 
     // ─────────────────────────────────────────────────────────────
-    // 导入区按钮
+    // 局部组件
     // ─────────────────────────────────────────────────────────────
-    component ImportButton: Item {
-        id: button
+    component StepBadge: Rectangle {
+        id: badge
 
-        property string text: ""
-        property bool primary: false
-        signal clicked()
+        property string label: ""
 
-        width: 124
-        height: 38
-        enabled: true
-        opacity: enabled ? 1.0 : 0.45
-        scale: mouse.pressed && enabled
-               ? 0.96
-               : (mouse.containsMouse && enabled ? 1.02 : 1.0)
-
-        Behavior on opacity {
-            NumberAnimation {
-                duration: Theme.durationFast
-                easing.type: Easing.OutCubic
-            }
-        }
-
-        Behavior on scale {
-            NumberAnimation {
-                duration: Theme.durationFast
-                easing.type: Easing.OutCubic
-            }
-        }
-
-        Rectangle {
-            anchors.fill: parent
-            radius: height / 2
-            gradient: Gradient {
-                orientation: Gradient.Horizontal
-                GradientStop {
-                    position: 0.0
-                    color: button.primary ? Theme.primary : Theme.surface
-                }
-                GradientStop {
-                    position: 1.0
-                    color: button.primary ? Theme.primaryEnd : Theme.surface
-                }
-            }
-            border.width: button.primary ? 0 : 1
-            border.color: Theme.border
-        }
-
-        Rectangle {
-            anchors.fill: parent
-            radius: height / 2
-            color: button.primary ? Theme.white : Theme.primarySoft
-            opacity: mouse.containsMouse && button.enabled
-                     ? (button.primary ? 0.10 : 0.55)
-                     : 0.0
-
-            Behavior on opacity {
-                NumberAnimation {
-                    duration: Theme.durationFast
-                    easing.type: Easing.OutCubic
-                }
-            }
-        }
+        width: 28
+        height: 20
+        radius: 6
+        color: Theme.goldSoft
+        border.width: 1
+        border.color: Theme.withAlpha(Theme.gold, 0.35)
 
         Text {
             anchors.centerIn: parent
-            text: button.text
-            color: button.primary ? Theme.white : Theme.primary
+            text: badge.label
+            color: Theme.textPrimary
             font.family: Theme.fontFamily
-            font.pixelSize: Theme.fontCaption
+            font.pixelSize: 10
             font.weight: Font.DemiBold
-        }
-
-        MouseArea {
-            id: mouse
-            anchors.fill: parent
-            hoverEnabled: true
-            cursorShape: button.enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
-            onClicked: {
-                if (button.enabled)
-                    button.clicked()
-            }
+            font.letterSpacing: 0.5
         }
     }
 
@@ -1315,7 +1479,7 @@ Item {
         scale: mouse.pressed ? 0.96 : (mouse.containsMouse ? 1.02 : 1.0)
 
         Behavior on scale {
-            NumberAnimation {
+            ScaleAnimator {
                 duration: Theme.durationFast
                 easing.type: Easing.OutCubic
             }
@@ -1323,11 +1487,11 @@ Item {
 
         Rectangle {
             anchors.fill: parent
-            radius: height / 2
+            radius: Theme.radiusButton
             color: mouse.containsMouse ? Theme.surfaceAlt : Theme.surface
             border.width: 1
             border.color: mouse.containsMouse
-                          ? Theme.withAlpha(Theme.primary, 0.22)
+                          ? Theme.withAlpha(Theme.primary, 0.28)
                           : Theme.border
 
             Behavior on color {
@@ -1363,9 +1527,55 @@ Item {
         }
     }
 
-    // ─────────────────────────────────────────────────────────────
-    // 文本输入框统一样式：聚焦时白底 + 主色边框，失焦灰底 + 细边框
-    // ─────────────────────────────────────────────────────────────
+    component DialogActionButton: Item {
+        id: button
+
+        property string label: ""
+        property bool strong: false
+        signal clicked()
+
+        scale: (button.strong) && mouse.pressed ? 0.96 : 1.0
+
+        Behavior on scale {
+            ScaleAnimator {
+                duration: Theme.durationFast
+                easing.type: Easing.OutCubic
+            }
+        }
+
+        Rectangle {
+            anchors.fill: parent
+            color: mouse.pressed
+                   ? Theme.fill
+                   : (mouse.containsMouse ? Theme.surfaceHover : Theme.transparent)
+
+            Behavior on color {
+                ColorAnimation {
+                    duration: Theme.durationFast
+                    easing.type: Easing.OutCubic
+                }
+            }
+        }
+
+        Text {
+            anchors.centerIn: parent
+            text: button.label
+            color: button.strong ? Theme.primary : Theme.textPrimary
+            font.family: Theme.fontFamily
+            font.pixelSize: Theme.fontBody
+            font.weight: button.strong ? Font.DemiBold : Font.Normal
+        }
+
+        MouseArea {
+            id: mouse
+            anchors.fill: parent
+            hoverEnabled: true
+            cursorShape: Qt.PointingHandCursor
+            onClicked: button.clicked()
+        }
+    }
+
+    // 文本输入框统一样式：聚焦时暖白底 + 主色边框，失焦暖灰底 + 细边框
     component FieldBackground: Rectangle {
         property bool active: false
 
@@ -1428,15 +1638,15 @@ Item {
                     String(Theme.wheelSectorD)
                 ]
 
-                // 外圈柔光
+                // 外圈柔光：鎏金 + 青玉
                 var halo = ctx.createRadialGradient(cx, cy, Math.max(0, radius - 14),
-                                                    cx, cy, radius + 8)
-                halo.addColorStop(0, "rgba(59,139,246,0)")
-                halo.addColorStop(0.72, "rgba(59,139,246,0.055)")
-                halo.addColorStop(1, "rgba(46,212,165,0)")
+                                                    cx, cy, radius + 10)
+                halo.addColorStop(0, "rgba(231,189,121,0)")
+                halo.addColorStop(0.72, "rgba(231,189,121,0.18)")
+                halo.addColorStop(1, "rgba(30,110,99,0)")
                 ctx.fillStyle = halo
                 ctx.beginPath()
-                ctx.arc(cx, cy, radius + 8, 0, Math.PI * 2)
+                ctx.arc(cx, cy, radius + 10, 0, Math.PI * 2)
                 ctx.fill()
 
                 for (var i = 0; i < count; ++i) {
@@ -1448,7 +1658,7 @@ Item {
                     ctx.closePath()
                     ctx.fillStyle = colors[i % colors.length]
                     ctx.fill()
-                    ctx.strokeStyle = "#FFFFFF"
+                    ctx.strokeStyle = "rgba(255,252,245,0.92)"
                     ctx.lineWidth = 2
                     ctx.stroke()
 
@@ -1464,8 +1674,8 @@ Item {
                         label = label.substring(0, 6) + "…"
 
                     ctx.font = "600 12px '" + Theme.fontFamily + "'"
-                    ctx.fillStyle = String(Theme.wheelText)
-                    ctx.shadowColor = "rgba(15,23,42,0.55)"
+                    ctx.fillStyle = String(Theme.onHero)
+                    ctx.shadowColor = "rgba(11,33,31,0.55)"
                     ctx.shadowBlur = 3
                     ctx.shadowOffsetY = 1.5
                     ctx.textAlign = "center"
@@ -1476,7 +1686,7 @@ Item {
                 ctx.shadowColor = "transparent"
                 ctx.shadowBlur = 0
                 ctx.shadowOffsetY = 0
-                ctx.strokeStyle = "rgba(255,255,255,0.92)"
+                ctx.strokeStyle = "rgba(255,252,245,0.92)"
                 ctx.lineWidth = 5
                 ctx.beginPath()
                 ctx.arc(cx, cy, radius, 0, Math.PI * 2)
@@ -1486,13 +1696,13 @@ Item {
 
         // 中心轴
         Rectangle {
-            width: 54
-            height: 54
-            radius: 27
+            width: 52
+            height: 52
+            radius: 26
             anchors.centerIn: parent
             color: Theme.surface
             border.width: 1
-            border.color: Theme.withAlpha(Theme.maskBase, 0.10)
+            border.color: Theme.withAlpha(Theme.ink, 0.10)
 
             Rectangle {
                 anchors.fill: parent
@@ -1500,20 +1710,20 @@ Item {
                 radius: width / 2
                 gradient: Theme.primaryGradient
                 border.width: 1
-                border.color: Theme.withAlpha(Theme.white, 0.35)
+                border.color: Theme.withAlpha(Theme.goldBright, 0.55)
 
                 Text {
                     anchors.centerIn: parent
                     text: "签"
-                    color: Theme.white
+                    color: Theme.onHero
                     font.family: Theme.fontFamily
-                    font.pixelSize: 18
+                    font.pixelSize: 17
                     font.weight: Font.Bold
                 }
             }
         }
 
-        // 顶部指针
+        // 顶部指针：朱砂 → 鎏金
         Canvas {
             width: 24
             height: 30
@@ -1529,11 +1739,11 @@ Item {
                 ctx.clearRect(0, 0, width, height)
 
                 var fill = ctx.createLinearGradient(0, 0, 0, height)
-                fill.addColorStop(0, String(Theme.primary))
-                fill.addColorStop(1, String(Theme.primaryEnd))
+                fill.addColorStop(0, String(Theme.cinnabar))
+                fill.addColorStop(1, String(Theme.gold))
 
                 ctx.fillStyle = fill
-                ctx.shadowColor = "rgba(31,35,41,0.18)"
+                ctx.shadowColor = "rgba(11,33,31,0.28)"
                 ctx.shadowBlur = 6
                 ctx.shadowOffsetY = 3
 
@@ -1547,7 +1757,7 @@ Item {
                 ctx.shadowBlur = 0
                 ctx.shadowColor = "transparent"
 
-                ctx.strokeStyle = "rgba(255,255,255,0.55)"
+                ctx.strokeStyle = "rgba(255,249,236,0.55)"
                 ctx.lineWidth = 1
                 ctx.stroke()
             }

@@ -8,7 +8,6 @@
 #include <QLocalSocket>
 #include <QLockFile>
 #include <QMessageBox>
-#include <QNetworkInformation>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
 #include <QQuickWindow>
@@ -23,7 +22,7 @@
 
 // CMakeLists.txt 通过 XIEQIAN_APP_VERSION 注入版本号；单独编译 main.cpp 时兜底
 #ifndef XIEQIAN_APP_VERSION
-#define XIEQIAN_APP_VERSION "1.2.7"
+#define XIEQIAN_APP_VERSION "1.2.8"
 #endif
 
 #ifdef Q_OS_WIN
@@ -269,8 +268,10 @@ void activateMainWindow(QQuickWindow *window)
     }
 
     // 保留“最大化”状态：只摘掉 Minimized 位，而不是无脑 showNormal 把窗口缩回去
-    const Qt::WindowStates state = window->windowStates();
+    Qt::WindowStates state = window->windowState();
     if (state & Qt::WindowMinimized) {
+        // Qt 6.8 同时提供 setWindowState(single) 与 setWindowStates(flags)；
+        // 这里需要保留“最大化/全屏”位，必须走 flags 版本，MSVC 与 GCC 才能一致编译。
         window->setWindowStates(state & ~Qt::WindowMinimized);
     }
     if (window->visibility() == QWindow::Hidden) {
@@ -319,40 +320,6 @@ int main(int argc, char *argv[])
     QCoreApplication::setApplicationVersion(QStringLiteral(XIEQIAN_APP_VERSION));
     // 任务栏与窗口图标：rc 资源负责 exe 图标，这里保证运行时窗口也用同一枚图标
     app.setWindowIcon(QIcon(QStringLiteral(":/ui/assets/app-icon-512.png")));
-
-    // ── 网络前置拦截 ────────────────────────────────────────────────
-    // 启动时就把 QNetworkInformation 的可达性后端装好，之后每个 AI 入口
-    // （颁奖词 / 名单 OCR / 成绩单 OCR / 函数生成）在发请求前都能同步判断：
-    // 断网直接返回“无网络连接”，不会先建 socket 再等 30 秒超时。
-    if (!QNetworkInformation::loadDefaultBackend()) {
-        qWarning().noquote() << "[NET] reachability backend unavailable | AI 请求将退化放行";
-    }
-    if (QNetworkInformation *network = QNetworkInformation::instance()) {
-        const auto logReachability = [](QNetworkInformation::Reachability value) {
-            const char *name = "Unknown";
-            switch (value) {
-            case QNetworkInformation::Reachability::Online:
-                name = "Online";
-                break;
-            case QNetworkInformation::Reachability::Disconnected:
-                name = "Disconnected";
-                break;
-            case QNetworkInformation::Reachability::Local:
-                name = "Local";
-                break;
-            case QNetworkInformation::Reachability::Site:
-                name = "Site";
-                break;
-            case QNetworkInformation::Reachability::Unknown:
-                name = "Unknown";
-                break;
-            }
-            qInfo().noquote() << "[NET] reachability=" << name;
-        };
-        QObject::connect(network, &QNetworkInformation::reachabilityChanged, &app,
-                         logReachability);
-        logReachability(network->reachability());
-    }
 
     // 单实例锁 + 激活通道：两个进程同时写 SQLite 会互相覆盖状态；
     // 已有实例时唤醒它的窗口再退出，而不是只弹“已在运行”。
@@ -446,7 +413,7 @@ int main(int argc, char *argv[])
         qWarning().noquote() << "[DB] startup recovery | isolated=" << oldFile;
         QMessageBox::warning(
             nullptr, QStringLiteral("撷签 · 数据已隔离重置"),
-            QStringLiteral("检测到本地数据库损坏（多由突然断电或还原卡中断写入导致）。\n\n"
+            QStringLiteral("检测到本地数据库损坏（多由突然断电或异常退出导致）。\n\n"
                            "旧库已自动隔离为：\n%1\n\n"
                            "程序已重建新数据库，抽签功能可以继续使用；"
                            "如需找回名单，可把该文件交给技术支持尝试修复。")

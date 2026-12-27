@@ -3,8 +3,9 @@ import QtQuick
 import ".."
 
 /*!
-    iOS 风格开关。
-    开启：轨道亮绿 #34C759；关闭：轨道浅灰 #E5E5EA；滑块纯白带轻投影。
+    开关（墨玉金签）。
+    开启：青玉轨道 + 鎏金细边；关闭：暖灰轨道；滑块纯白带暖调轻投影。
+    保留 checked / interactive / toggled(bool) 与 51×31 尺寸，旧页面无需改动。
 */
 Item {
     id: control
@@ -43,6 +44,24 @@ Item {
         anchors.fill: parent
         radius: height / 2
         color: Theme.mix(Theme.switchOff, Theme.switchOn, control.progress)
+        border.width: 1
+        border.color: control.progress > 0.5
+                      ? Theme.withAlpha(Theme.goldBright, 0.62)
+                      : Theme.withAlpha(Theme.border, 0.95)
+
+        // 轨道顶部柔光，增加玉质体积感
+        Rectangle {
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.top: parent.top
+            anchors.leftMargin: 4
+            anchors.rightMargin: 4
+            anchors.topMargin: 2
+            height: 8
+            radius: 4
+            color: Theme.withAlpha(Theme.white, 0.12)
+            opacity: 0.35 + control.progress * 0.45
+        }
     }
 
     Rectangle {
@@ -53,7 +72,7 @@ Item {
         width: 27
         height: 27
         radius: width / 2
-        color: Theme.shadowColorStrong
+        color: Theme.withAlpha(Theme.ink, 0.20)
     }
 
     Rectangle {
@@ -64,7 +83,21 @@ Item {
         width: 27
         height: 27
         radius: width / 2
-        color: Theme.white
+        color: Theme.surface
+        border.width: 1
+        border.color: Theme.withAlpha(Theme.gold, 0.28 + control.progress * 0.34)
+
+        // 滑块顶部小高光
+        Rectangle {
+            anchors.horizontalCenter: parent.horizontalCenter
+            anchors.top: parent.top
+            anchors.topMargin: 4
+            width: 14
+            height: 5
+            radius: 2.5
+            color: Theme.white
+            opacity: 0.9
+        }
     }
 
     MouseArea {

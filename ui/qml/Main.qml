@@ -4,9 +4,15 @@ import QtQuick.Controls
 import QtMultimedia
 
 import "."
-import "pages"
 import "components"
 
+/*!
+    撷签 XieQian 主壳 · V1.2.8「墨玉金签」。
+    - 深墨绿标题栏 + 侧栏：品牌字象牙白 + 鎏金，导航选中态为青玉/鎏金胶囊 + 左侧金条 + 柔光
+    - 内容区由 AuroraBackground 统一铺宣纸暖底，页面 Loader 叠在其上（页面保持透明）
+    - 8 个页面 Loader（含隐藏的开发者控制台）、单实例、无边框窗口、启动页、欢迎弹窗、存储提示
+    - V1.2.8 移除旧版顶部警示横幅与请求诊断弹窗，主壳保持纯离线
+*/
 ApplicationWindow {
     id: window
 
@@ -138,9 +144,8 @@ ApplicationWindow {
         // 非最大化时留 1px 边距：圆角边缘的裁切不会咬掉内容
         anchors.margins: window.maximized ? 0 : 1
         radius: window.maximized ? 0 : Theme.radiusWindow
-        color: Theme.background
-        border.width: window.maximized ? 0 : 1
-        border.color: Theme.withAlpha(Theme.maskBase, 0.06)
+        color: Theme.ink
+        border.width: 0
         clip: true
 
         // 最大化时立即变直角，不要有过渡动画，避免四角瞬间露出桌面
@@ -154,17 +159,77 @@ ApplicationWindow {
         }
 
         // ─────────────────────────────────────────────────────────
-        // 48px 自绘标题栏
+        // 深墨绿标题栏：象牙白品牌 + 鎏金细节 + 金色发丝底边
         // 拖动与双击由 Win32 的 HTCAPTION 接管，这里只保留兜底
         // ─────────────────────────────────────────────────────────
         Rectangle {
             id: titleBar
+
             anchors.top: parent.top
             anchors.left: parent.left
             anchors.right: parent.right
             height: window.titleBarHeight
-            color: Theme.surface
+            radius: window.maximized ? 0 : Theme.radiusWindow
             z: 20
+            gradient: Gradient {
+                orientation: Gradient.Horizontal
+                GradientStop { position: 0.0; color: "#0A211F" }
+                GradientStop { position: 0.48; color: "#123A34" }
+                GradientStop { position: 1.0; color: "#0C2724" }
+            }
+
+            // 顶部 1px 暖光
+            Rectangle {
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.top: parent.top
+                anchors.leftMargin: 16
+                anchors.rightMargin: 16
+                height: 1
+                color: Theme.withAlpha(Theme.onHero, 0.07)
+            }
+
+            // 右端淡金弧线，呼应宣纸与签筒口沿
+            Canvas {
+                anchors.fill: parent
+                z: 0
+
+                onWidthChanged: requestPaint()
+                onHeightChanged: requestPaint()
+                Component.onCompleted: requestPaint()
+
+                onPaint: {
+                    if (width <= 0 || height <= 0)
+                        return
+
+                    var ctx = getContext("2d")
+                    ctx.setTransform(1, 0, 0, 1, 0, 0)
+                    ctx.clearRect(0, 0, width, height)
+
+                    ctx.save()
+                    ctx.translate(width - 36, -22)
+                    for (var ring = 0; ring < 4; ++ring) {
+                        ctx.beginPath()
+                        ctx.arc(0, 0, 110 + ring * 40, 0, Math.PI * 2)
+                        ctx.lineWidth = ring === 0 ? 1.2 : 1.0
+                        ctx.strokeStyle = ring === 0 ? "rgba(231,189,121,0.16)"
+                                                     : "rgba(231,189,121,0.07)"
+                        ctx.stroke()
+                    }
+                    ctx.restore()
+
+                    // 稀疏金屑
+                    for (var i = 0; i < 18; ++i) {
+                        var sx = ((i * 7919 + 17) % 9973) / 9973 * width
+                        var sy = ((i * 104729 + 11) % 9967) / 9967 * height
+                        ctx.beginPath()
+                        ctx.arc(sx, sy, 1 + (i % 3) * 0.4, 0, Math.PI * 2)
+                        ctx.fillStyle = i % 4 === 0 ? "rgba(231,189,121,0.30)"
+                                                    : "rgba(255,248,232,0.12)"
+                        ctx.fill()
+                    }
+                }
+            }
 
             MouseArea {
                 anchors.fill: parent
@@ -173,52 +238,101 @@ ApplicationWindow {
                 onDoubleClicked: window.toggleMaximize()
             }
 
+            // 底部鎏金发丝线
             Rectangle {
                 anchors.left: parent.left
                 anchors.right: parent.right
                 anchors.bottom: parent.bottom
                 height: 1
-                color: Theme.hairline
+                gradient: Gradient {
+                    orientation: Gradient.Horizontal
+                    GradientStop { position: 0.0; color: "#2EE7BD79" }
+                    GradientStop { position: 0.5; color: "#8CE7BD79" }
+                    GradientStop { position: 1.0; color: "#38E7BD79" }
+                }
             }
 
+            // 品牌区：图标 + 撷签 / XIE QIAN + 分隔 + 签名文案
+            // Row 的子项不设 anchors（positioner 内部用显式高度与垂直对齐）
             Row {
                 anchors.left: parent.left
-                anchors.leftMargin: 20
+                anchors.leftMargin: 18
                 anchors.verticalCenter: parent.verticalCenter
-                spacing: 10
+                spacing: 11
 
-                Image {
-                    width: 30
-                    height: 30
-                    source: "qrc:/ui/assets/app-icon-512.png"
-                    sourceSize.width: 96
-                    sourceSize.height: 96
-                    fillMode: Image.PreserveAspectFit
-                    smooth: true
-                    mipmap: true
+                Rectangle {
+                    width: 36
+                    height: 36
+                    radius: 11
+                    color: Theme.withAlpha(Theme.onHero, 0.07)
+                    border.width: 1
+                    border.color: Theme.withAlpha(Theme.goldBright, 0.45)
+
+                    Image {
+                        anchors.centerIn: parent
+                        width: 30
+                        height: 30
+                        source: "qrc:/ui/assets/app-icon-512.png"
+                        sourceSize.width: 96
+                        sourceSize.height: 96
+                        fillMode: Image.PreserveAspectFit
+                        smooth: true
+                        mipmap: true
+                    }
                 }
 
-                Column {
-                    spacing: -1
+                Item {
+                    width: brandTitleColumn.implicitWidth
+                    height: 36
 
-                    Text {
-                        text: "撷签"
-                        color: Theme.textPrimary
-                        font.family: Theme.fontFamily
-                        font.pixelSize: 17
-                        font.weight: Font.Bold
-                    }
+                    Column {
+                        id: brandTitleColumn
+                        anchors.verticalCenter: parent.verticalCenter
+                        spacing: -1
 
-                    Text {
-                        text: "XIE QIAN"
-                        color: Theme.textTertiary
-                        font.family: Theme.fontFamily
-                        font.pixelSize: 8
-                        font.letterSpacing: 1.7
+                        Text {
+                            text: "撷签"
+                            color: Theme.onHero
+                            font.family: Theme.fontFamily
+                            font.pixelSize: 18
+                            font.weight: Font.Bold
+                            font.letterSpacing: 2
+                        }
+
+                        Text {
+                            text: "XIE QIAN"
+                            color: Theme.goldBright
+                            font.family: Theme.fontFamily
+                            font.pixelSize: 8
+                            font.letterSpacing: 2.4
+                        }
                     }
+                }
+
+                Item {
+                    width: 1
+                    height: 36
+
+                    Rectangle {
+                        anchors.centerIn: parent
+                        width: 1
+                        height: 22
+                        color: Theme.withAlpha(Theme.gold, 0.32)
+                    }
+                }
+
+                Text {
+                    height: 36
+                    verticalAlignment: Text.AlignVCenter
+                    text: "课堂抽签 · 墨玉金签"
+                    color: Theme.onHeroFaint
+                    font.family: Theme.fontFamily
+                    font.pixelSize: 11
+                    font.letterSpacing: 1.6
                 }
             }
 
+            // 窗口控制按钮：深色适配
             Row {
                 anchors.right: parent.right
                 anchors.rightMargin: 8
@@ -238,6 +352,18 @@ ApplicationWindow {
                     onTriggered: window.toggleMaximize()
                 }
 
+                Item {
+                    width: 10
+                    height: 32
+
+                    Rectangle {
+                        anchors.centerIn: parent
+                        width: 1
+                        height: 16
+                        color: Theme.withAlpha(Theme.gold, 0.28)
+                    }
+                }
+
                 TitleButton {
                     iconKind: 2
                     danger: true
@@ -248,7 +374,7 @@ ApplicationWindow {
         }
 
         // ─────────────────────────────────────────────────────────
-        // 72px 纯白侧边栏
+        // 深墨绿侧边栏：青玉/鎏金光晕 + 金线 + 导航胶囊
         // ─────────────────────────────────────────────────────────
         Rectangle {
             id: sidebar
@@ -256,22 +382,130 @@ ApplicationWindow {
             anchors.bottom: parent.bottom
             anchors.left: parent.left
             width: window.sidebarWidth
-            color: Theme.surface
+            radius: window.maximized ? 0 : Theme.radiusWindow
+            gradient: Theme.sidebarGradient
             z: 10
 
+            // 侧栏背景：顶部青玉光、底部鎏金光、淡金「签」水印
+            Canvas {
+                id: sidebarGlow
+                anchors.fill: parent
+
+                onWidthChanged: requestPaint()
+                onHeightChanged: requestPaint()
+                Component.onCompleted: requestPaint()
+
+                onPaint: {
+                    if (width <= 0 || height <= 0)
+                        return
+
+                    var ctx = getContext("2d")
+                    ctx.setTransform(1, 0, 0, 1, 0, 0)
+                    ctx.clearRect(0, 0, width, height)
+
+                    // 顶部青玉光
+                    var topGlow = ctx.createRadialGradient(width / 2, 46, 0,
+                                                           width / 2, 46, 210)
+                    topGlow.addColorStop(0.0, "rgba(47,145,124,0.26)")
+                    topGlow.addColorStop(0.45, "rgba(30,110,99,0.10)")
+                    topGlow.addColorStop(1.0, "rgba(30,110,99,0)")
+                    ctx.fillStyle = topGlow
+                    ctx.fillRect(0, 0, width, height)
+
+                    // 底部鎏金光
+                    var bottomGlow = ctx.createRadialGradient(width / 2, height - 40, 0,
+                                                              width / 2, height - 40, 190)
+                    bottomGlow.addColorStop(0.0, "rgba(231,189,121,0.18)")
+                    bottomGlow.addColorStop(0.5, "rgba(192,143,75,0.06)")
+                    bottomGlow.addColorStop(1.0, "rgba(192,143,75,0)")
+                    ctx.fillStyle = bottomGlow
+                    ctx.fillRect(0, 0, width, height)
+
+                    // 淡金「签」水印
+                    ctx.save()
+                    ctx.globalAlpha = 0.045
+                    ctx.fillStyle = "#E7BD79"
+                    ctx.font = "bold 118px '" + Theme.fontFamily + "', 'Noto Sans CJK SC', 'WenQuanYi Micro Hei', sans-serif"
+                    ctx.textAlign = "center"
+                    ctx.textBaseline = "middle"
+                    ctx.fillText("签", width / 2, height - 96)
+                    ctx.restore()
+
+                    // 金屑
+                    for (var i = 0; i < 18; ++i) {
+                        var sx = ((i * 53 + 11) % 100) / 100 * width
+                        var sy = ((i * 71 + 7) % 100) / 100 * height
+                        ctx.beginPath()
+                        ctx.arc(sx, sy, 0.8 + (i % 3) * 0.4, 0, Math.PI * 2)
+                        ctx.fillStyle = i % 4 === 0 ? "rgba(231,189,121,0.32)"
+                                                    : "rgba(255,248,232,0.14)"
+                        ctx.fill()
+                    }
+                }
+            }
+
+            // 右侧鎏金发丝边 + 内侧微光
             Rectangle {
                 anchors.top: parent.top
                 anchors.bottom: parent.bottom
                 anchors.right: parent.right
                 width: 1
-                color: Theme.hairline
+                color: Theme.withAlpha(Theme.gold, 0.32)
+            }
+
+            Rectangle {
+                anchors.top: parent.top
+                anchors.bottom: parent.bottom
+                anchors.right: parent.right
+                anchors.rightMargin: 1
+                width: 1
+                color: Theme.withAlpha(Theme.onHero, 0.05)
+            }
+
+            // 顶部小金饰
+            Item {
+                id: sidebarOrnament
+
+                anchors.top: parent.top
+                anchors.topMargin: 14
+                anchors.horizontalCenter: parent.horizontalCenter
+                width: 62
+                height: 12
+
+                Rectangle {
+                    anchors.left: parent.left
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: 20
+                    height: 1
+                    color: Theme.withAlpha(Theme.goldBright, 0.42)
+                }
+
+                Rectangle {
+                    anchors.centerIn: parent
+                    width: 5
+                    height: 5
+                    radius: 1
+                    rotation: 45
+                    color: Theme.goldBright
+                    opacity: 0.85
+                }
+
+                Rectangle {
+                    anchors.right: parent.right
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: 20
+                    height: 1
+                    color: Theme.withAlpha(Theme.goldBright, 0.42)
+                }
             }
 
             Column {
-                anchors.top: parent.top
-                anchors.topMargin: 16
+                id: navTopColumn
+
+                anchors.top: sidebarOrnament.bottom
+                anchors.topMargin: 12
                 anchors.horizontalCenter: parent.horizontalCenter
-                spacing: 8
+                spacing: 4
 
                 NavItem {
                     iconKind: 6
@@ -315,10 +549,12 @@ ApplicationWindow {
             }
 
             Column {
+                id: navBottomColumn
+
                 anchors.bottom: parent.bottom
-                anchors.bottomMargin: 16
+                anchors.bottomMargin: 14
                 anchors.horizontalCenter: parent.horizontalCenter
-                spacing: 8
+                spacing: 4
 
                 NavItem {
                     iconKind: 4
@@ -335,84 +571,52 @@ ApplicationWindow {
                     enabled: !window.uiLocked
                     onTriggered: window.navigate(5)
                 }
-            }
-        }
 
-        // ─────────────────────────────────────────────────────────
-        // 系统盘警示：数据目录回退到系统盘时提示“还原卡会清空数据”
-        // 横幅只在内容区宽度上展开，不覆盖侧边栏与标题栏
-        // ─────────────────────────────────────────────────────────
-        Rectangle {
-            id: restoreGuardBanner
+                // 离线签名：小玉点 + 「离线 · 本机」
+                Item {
+                    width: Theme.sidebarWidth
+                    height: 22
 
-            visible: backendBridge.dataPathWarning
-            anchors.top: titleBar.bottom
-            anchors.left: sidebar.right
-            anchors.right: parent.right
-            height: visible ? 48 : 0
-            color: Theme.warningSoft
-            z: 15
-            clip: true
+                    Rectangle {
+                        id: offlineDot
 
-            Rectangle {
-                anchors.left: parent.left
-                anchors.right: parent.right
-                anchors.bottom: parent.bottom
-                height: 1
-                color: Theme.withAlpha(Theme.warning, 0.35)
-            }
+                        width: 5
+                        height: 5
+                        radius: 2.5
+                        anchors.left: parent.left
+                        anchors.leftMargin: 25
+                        anchors.verticalCenter: parent.verticalCenter
+                        color: Theme.primaryEnd
+                    }
 
-            Rectangle {
-                id: restoreGuardMarker
-
-                width: 18
-                height: 18
-                radius: width / 2
-                anchors.left: parent.left
-                anchors.leftMargin: 20
-                anchors.verticalCenter: parent.verticalCenter
-                color: Theme.warning
-
-                Text {
-                    anchors.centerIn: parent
-                    text: "!"
-                    color: Theme.textInverse
-                    font.family: Theme.fontFamily
-                    font.pixelSize: Theme.fontCaption
-                    font.weight: Font.Bold
+                    Text {
+                        anchors.left: offlineDot.right
+                        anchors.leftMargin: 6
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: "离线 · 本机"
+                        color: Theme.onHeroFaint
+                        font.family: Theme.fontFamily
+                        font.pixelSize: 9
+                        font.letterSpacing: 1.2
+                    }
                 }
             }
-
-            Text {
-                id: restoreGuardText
-
-                anchors.left: restoreGuardMarker.right
-                anchors.leftMargin: 10
-                anchors.right: parent.right
-                anchors.rightMargin: 20
-                anchors.verticalCenter: parent.verticalCenter
-                text: "当前数据保存于系统盘，可能被还原卡清空。请使用桌面上的“防还原启动”脚本。"
-                color: Theme.textPrimary
-                font.family: Theme.fontFamily
-                font.pixelSize: Theme.fontCaption
-                wrapMode: Text.WordWrap
-            }
         }
 
         // ─────────────────────────────────────────────────────────
-        // 内容区
+        // 内容区：AuroraBackground 统一铺底 + 页面栈
         // ─────────────────────────────────────────────────────────
         Item {
             id: contentArea
-            anchors.top: restoreGuardBanner.visible ? restoreGuardBanner.bottom : titleBar.bottom
+            anchors.top: titleBar.bottom
             anchors.left: sidebar.right
             anchors.right: parent.right
             anchors.bottom: parent.bottom
             clip: true
 
-            Rectangle {
+            AuroraBackground {
                 anchors.fill: parent
-                color: Theme.background
+                animated: backendBridge.motionEnabled
             }
 
             Item {
@@ -566,6 +770,18 @@ ApplicationWindow {
         }
     }
 
+    // 窗口外框金线：盖在页面与弹窗之上，保持窗口圆角与鎏金描边始终完整
+    Rectangle {
+        id: windowFrame
+
+        anchors.fill: windowPanel
+        radius: window.maximized ? 0 : Theme.radiusWindow
+        color: Theme.transparent
+        border.width: window.maximized ? 0 : 1
+        border.color: Theme.withAlpha(Theme.gold, 0.48)
+        z: 99500
+    }
+
     // ═════════════════════════════════════════════════════════════
     // 中奖贺卡：挂载在窗口顶层，遮罩覆盖侧边栏与标题栏
     // ═════════════════════════════════════════════════════════════
@@ -594,7 +810,7 @@ ApplicationWindow {
     }
 
     // ═════════════════════════════════════════════════════════════
-    // 启动页：全屏浅色品牌页，2.5 秒后淡出
+    // 启动页：深墨绿 + 青玉/鎏金极光 + 图标光环 + 金色进度条，1.4 秒后淡出
     // ═════════════════════════════════════════════════════════════
     Item {
         id: splashScreen
@@ -608,7 +824,9 @@ ApplicationWindow {
             id: splashBackground
             anchors.fill: parent
             radius: window.maximized ? 0 : Theme.radiusWindow
-            color: "#FAFBFC"
+            gradient: Theme.heroGradient
+            border.width: window.maximized ? 0 : 1
+            border.color: Theme.withAlpha(Theme.gold, 0.48)
             clip: true
 
             Canvas {
@@ -625,62 +843,126 @@ ApplicationWindow {
                         return
 
                     var ctx = getContext("2d")
+                    ctx.setTransform(1, 0, 0, 1, 0, 0)
                     ctx.clearRect(0, 0, width, height)
 
-                    var cx = width / 2
-                    var cy = height * 0.44
-                    var glow = ctx.createRadialGradient(cx, cy, 0,
-                                                        cx, cy,
-                                                        Math.max(width, height) * 0.56)
-                    glow.addColorStop(0, "rgba(59,139,246,0.075)")
-                    glow.addColorStop(0.52, "rgba(46,212,165,0.028)")
-                    glow.addColorStop(1, "rgba(59,139,246,0)")
-                    ctx.fillStyle = glow
-                    ctx.fillRect(0, 0, width, height)
+                    var w = width
+                    var h = height
+                    var cx = w / 2
+                    var cy = h * 0.42
+
+                    // 中心青玉光
+                    var jade = ctx.createRadialGradient(cx, cy, 0, cx, cy, Math.max(w, h) * 0.56)
+                    jade.addColorStop(0.0, "rgba(47,145,124,0.30)")
+                    jade.addColorStop(0.40, "rgba(30,110,99,0.12)")
+                    jade.addColorStop(1.0, "rgba(11,33,31,0)")
+                    ctx.fillStyle = jade
+                    ctx.fillRect(0, 0, w, h)
+
+                    // 右上鎏金光
+                    var gold = ctx.createRadialGradient(w * 0.88, h * 0.08, 0,
+                                                        w * 0.88, h * 0.08, Math.max(w, h) * 0.52)
+                    gold.addColorStop(0.0, "rgba(231,189,121,0.26)")
+                    gold.addColorStop(0.45, "rgba(231,189,121,0.07)")
+                    gold.addColorStop(1.0, "rgba(231,189,121,0)")
+                    ctx.fillStyle = gold
+                    ctx.fillRect(0, 0, w, h)
+
+                    // 左下朱砂微光
+                    var cinnabar = ctx.createRadialGradient(w * 0.06, h * 0.96, 0,
+                                                            w * 0.06, h * 0.96, Math.max(w, h) * 0.44)
+                    cinnabar.addColorStop(0.0, "rgba(189,71,54,0.18)")
+                    cinnabar.addColorStop(0.55, "rgba(189,71,54,0.05)")
+                    cinnabar.addColorStop(1.0, "rgba(189,71,54,0)")
+                    ctx.fillStyle = cinnabar
+                    ctx.fillRect(0, 0, w, h)
+
+                    // 品牌周围的同心金环
+                    for (var ring = 0; ring < 4; ++ring) {
+                        ctx.beginPath()
+                        ctx.arc(cx, cy, 150 + ring * 62, 0, Math.PI * 2)
+                        ctx.lineWidth = ring === 0 ? 1.4 : 1.0
+                        ctx.strokeStyle = ring === 0 ? "rgba(231,189,121,0.20)"
+                                                     : "rgba(231,189,121,0.075)"
+                        ctx.stroke()
+                    }
+
+                    // 星点
+                    var stars = 86
+                    for (var i = 0; i < stars; ++i) {
+                        var sx = ((i * 7919 + 31) % 9973) / 9973 * w
+                        var sy = ((i * 104729 + 17) % 9967) / 9967 * h
+                        var sr = 0.8 + (i % 4) * 0.55
+                        ctx.beginPath()
+                        ctx.arc(sx, sy, sr, 0, Math.PI * 2)
+                        ctx.fillStyle = i % 5 === 0 ? "rgba(231,189,121,0.50)"
+                                                    : "rgba(255,248,232,0.24)"
+                        ctx.fill()
+                    }
+
+                    // 右下淡金「签」水印：克制尺寸，只做纸面暗纹
+                    ctx.save()
+                    ctx.globalAlpha = 0.05
+                    ctx.fillStyle = "#E7BD79"
+                    ctx.font = "bold " + Math.round(Math.min(w, h) * 0.36) + "px '" + Theme.fontFamily + "', 'Noto Sans CJK SC', 'WenQuanYi Micro Hei', sans-serif"
+                    ctx.textAlign = "right"
+                    ctx.textBaseline = "bottom"
+                    ctx.fillText("签", w - 46, h - 26)
+                    ctx.restore()
+
+                    // 左上淡金弧线
+                    ctx.save()
+                    ctx.translate(20, 12)
+                    for (var arc = 0; arc < 3; ++arc) {
+                        ctx.beginPath()
+                        ctx.arc(0, 0, 120 + arc * 48, 0, Math.PI * 2)
+                        ctx.lineWidth = 1.0
+                        ctx.strokeStyle = "rgba(231,189,121,0.09)"
+                        ctx.stroke()
+                    }
+                    ctx.restore()
                 }
             }
 
-            // 轻量光点：纯 Rectangle + NumberAnimation，不依赖 QtQuick.Particles
+            // 轻量光点：纯 Rectangle + 动画，不依赖 QtQuick.Particles
             Repeater {
-                model: 14
+                model: 16
 
                 delegate: Rectangle {
                     id: splashDot
 
                     readonly property real startY: splashBackground.height
-                                                      * (0.62 + 0.32 * ((index * 37) % 100) / 100)
+                                                      * (0.60 + 0.34 * ((index * 37) % 100) / 100)
 
                     x: splashBackground.width * ((index * 61) % 100) / 100
-                    y: startY
-                    width: 3 + index % 4
+                    width: 2 + index % 4
                     height: width
                     radius: width / 2
-                    color: index % 3 === 0 ? "#8FC4FF" : "#A9E6D3"
-                    opacity: 0.0
+                    color: index % 3 === 0 ? Theme.goldBright : Theme.primaryEnd
                     z: 1
 
                     NumberAnimation on y {
-                        running: splashScreen.visible
+                        running: splashScreen.visible && !window.reducedMotion
                         loops: Animation.Infinite
                         from: splashDot.startY
-                        to: splashDot.startY - splashBackground.height * 0.42
+                        to: splashDot.startY - splashBackground.height * 0.44
                         duration: 7000 + (index % 6) * 1100
                         easing.type: Easing.Linear
                     }
 
                     SequentialAnimation on opacity {
-                        running: splashScreen.visible
+                        running: splashScreen.visible && !window.reducedMotion
                         loops: Animation.Infinite
 
                         NumberAnimation {
                             from: 0.0
-                            to: 0.55
+                            to: 0.42 + (index % 3) * 0.06
                             duration: 1800 + (index % 4) * 320
                             easing.type: Easing.InOutSine
                         }
 
                         NumberAnimation {
-                            from: 0.55
+                            from: 0.42
                             to: 0.0
                             duration: 2600 + (index % 3) * 420
                             easing.type: Easing.InOutSine
@@ -691,19 +973,103 @@ ApplicationWindow {
 
             Column {
                 anchors.centerIn: parent
-                width: 400
+                width: 440
                 spacing: 0
                 z: 2
 
+                // 图标 + 旋转金环
                 Item {
                     width: parent.width
-                    height: 168
+                    height: 196
+
+                    Item {
+                        id: splashRing
+                        anchors.centerIn: parent
+                        width: 196
+                        height: 196
+
+                        Canvas {
+                            anchors.fill: parent
+
+                            onWidthChanged: requestPaint()
+                            onHeightChanged: requestPaint()
+                            Component.onCompleted: requestPaint()
+
+                            onPaint: {
+                                if (width <= 0 || height <= 0)
+                                    return
+
+                                var ctx = getContext("2d")
+                                ctx.setTransform(1, 0, 0, 1, 0, 0)
+                                ctx.clearRect(0, 0, width, height)
+
+                                var cx = width / 2
+                                var cy = height / 2
+                                var r = width / 2 - 8
+                                var pi2 = Math.PI * 2
+
+                                // 图标背后的柔光
+                                var glow = ctx.createRadialGradient(cx, cy, r * 0.35, cx, cy, r)
+                                glow.addColorStop(0.0, "rgba(231,189,121,0.26)")
+                                glow.addColorStop(0.5, "rgba(47,145,124,0.14)")
+                                glow.addColorStop(1.0, "rgba(11,33,31,0)")
+                                ctx.fillStyle = glow
+                                ctx.fillRect(0, 0, width, height)
+
+                                // 细金环
+                                ctx.beginPath()
+                                ctx.arc(cx, cy, r, 0, pi2)
+                                ctx.lineWidth = 1.2
+                                ctx.strokeStyle = "rgba(231,189,121,0.32)"
+                                ctx.stroke()
+
+                                // 三段金/玉弧，旋转时形成缓慢流转
+                                ctx.lineCap = "round"
+                                ctx.beginPath()
+                                ctx.arc(cx, cy, r, -Math.PI * 0.94, -Math.PI * 0.34)
+                                ctx.lineWidth = 2.2
+                                ctx.strokeStyle = "rgba(231,189,121,0.85)"
+                                ctx.stroke()
+
+                                ctx.beginPath()
+                                ctx.arc(cx, cy, r, Math.PI * 0.10, Math.PI * 0.46)
+                                ctx.lineWidth = 2
+                                ctx.strokeStyle = "rgba(47,145,124,0.72)"
+                                ctx.stroke()
+
+                                ctx.beginPath()
+                                ctx.arc(cx, cy, r, Math.PI * 0.62, Math.PI * 0.80)
+                                ctx.lineWidth = 1.6
+                                ctx.strokeStyle = "rgba(231,189,121,0.45)"
+                                ctx.stroke()
+
+                                // 12 颗金珠
+                                for (var k = 0; k < 12; ++k) {
+                                    var a = k * pi2 / 12 - Math.PI / 2
+                                    ctx.beginPath()
+                                    ctx.arc(cx + Math.cos(a) * r, cy + Math.sin(a) * r,
+                                            k % 3 === 0 ? 2.4 : 1.5, 0, pi2)
+                                    ctx.fillStyle = k % 3 === 0 ? "rgba(255,246,220,0.9)"
+                                                                : "rgba(231,189,121,0.55)"
+                                    ctx.fill()
+                                }
+                            }
+                        }
+
+                        RotationAnimator on rotation {
+                            from: 0
+                            to: 360
+                            duration: 42000
+                            loops: Animation.Infinite
+                            running: splashScreen.visible && !window.reducedMotion
+                        }
+                    }
 
                     Image {
                         id: splashLogo
                         anchors.centerIn: parent
-                        width: 152
-                        height: 152
+                        width: 140
+                        height: 140
                         source: "qrc:/ui/assets/app-icon-512.png"
                         sourceSize.width: 512
                         sourceSize.height: 512
@@ -715,7 +1081,7 @@ ApplicationWindow {
                         // 只跑一次的入场缩放：顶层独立 Animator，插值在渲染线程完成，结束时回写 scale
                         ScaleAnimator {
                             target: splashLogo
-                            from: 0.94
+                            from: 0.90
                             to: 1.0
                             duration: 760
                             easing.type: Easing.OutCubic
@@ -724,65 +1090,135 @@ ApplicationWindow {
                     }
                 }
 
-                Item { width: 1; height: 20 }
+                Item { width: 1; height: 8 }
 
                 Text {
                     id: splashTitle
                     width: parent.width
                     text: "撷签"
                     horizontalAlignment: Text.AlignHCenter
-                    color: Theme.textPrimary
+                    color: Theme.onHero
                     font.family: Theme.fontFamily
-                    font.pixelSize: 36
+                    font.pixelSize: 40
                     font.weight: Font.Bold
-                    font.letterSpacing: 3
+                    font.letterSpacing: 10
                 }
 
-                Item { width: 1; height: 6 }
+                Item { width: 1; height: 10 }
+
+                // 金色分隔：线 + 菱 + 线
+                Item {
+                    width: parent.width
+                    height: 12
+
+                    Rectangle {
+                        anchors.left: parent.left
+                        anchors.right: splashDividerDiamond.left
+                        anchors.rightMargin: 10
+                        anchors.verticalCenter: parent.verticalCenter
+                        height: 1
+                        color: Theme.withAlpha(Theme.goldBright, 0.42)
+                    }
+
+                    Rectangle {
+                        id: splashDividerDiamond
+
+                        anchors.centerIn: parent
+                        width: 6
+                        height: 6
+                        radius: 1
+                        rotation: 45
+                        color: Theme.goldBright
+                    }
+
+                    Rectangle {
+                        anchors.left: splashDividerDiamond.right
+                        anchors.leftMargin: 10
+                        anchors.right: parent.right
+                        anchors.verticalCenter: parent.verticalCenter
+                        height: 1
+                        color: Theme.withAlpha(Theme.goldBright, 0.42)
+                    }
+                }
+
+                Item { width: 1; height: 10 }
 
                 Text {
                     id: splashSubtitle
                     width: parent.width
                     text: "XIE QIAN"
                     horizontalAlignment: Text.AlignHCenter
-                    color: Theme.textSecondary
+                    color: Theme.goldBright
                     font.family: Theme.fontFamily
                     font.pixelSize: 11
-                    font.letterSpacing: 5
+                    font.letterSpacing: 6
                 }
 
-                Item { width: 1; height: 14 }
+                Item { width: 1; height: 16 }
 
                 Text {
                     id: splashTagline
                     width: parent.width
                     text: "让每一次选择，都值得期待"
                     horizontalAlignment: Text.AlignHCenter
-                    color: Theme.textSecondary
+                    color: Theme.onHeroMuted
                     font.family: Theme.fontFamily
-                    font.pixelSize: 16
+                    font.pixelSize: 15
+                    font.letterSpacing: 1.4
                 }
 
-                Item { width: 1; height: 34 }
+                Item { width: 1; height: 36 }
 
                 Item {
                     width: parent.width
-                    height: 6
+                    height: 10
 
                     Rectangle {
                         id: progressTrack
-                        width: 252
-                        height: 6
-                        radius: 3
+                        width: 272
+                        height: 4
+                        radius: 2
                         anchors.centerIn: parent
-                        color: "#DDE1E6"
+                        color: Theme.withAlpha(Theme.onHero, 0.12)
+                        border.width: 1
+                        border.color: Theme.withAlpha(Theme.gold, 0.30)
 
                         Rectangle {
                             id: progressFill
                             width: 0
                             height: parent.height
                             radius: parent.radius
-                            gradient: Theme.primaryGradient
+                            gradient: Theme.goldGradient
+                        }
+
+                        Rectangle {
+                            id: progressHead
+                            width: 8
+                            height: 8
+                            radius: 4
+                            anchors.right: progressFill.right
+                            anchors.rightMargin: -4
+                            anchors.verticalCenter: parent.verticalCenter
+                            color: "#FFF3D8"
+                            border.width: 1
+                            border.color: Theme.gold
+
+                            SequentialAnimation on opacity {
+                                running: splashScreen.visible && !window.reducedMotion
+                                loops: Animation.Infinite
+                                NumberAnimation {
+                                    from: 0.55
+                                    to: 1.0
+                                    duration: 900
+                                    easing.type: Easing.InOutSine
+                                }
+                                NumberAnimation {
+                                    from: 1.0
+                                    to: 0.55
+                                    duration: 900
+                                    easing.type: Easing.InOutSine
+                                }
+                            }
                         }
                     }
                 }
@@ -792,12 +1228,12 @@ ApplicationWindow {
                 Text {
                     id: splashStatus
                     width: parent.width
-                    text: "正在准备签盘"
+                    text: "正在启封签筒…"
                     horizontalAlignment: Text.AlignHCenter
-                    color: Theme.textTertiary
+                    color: Theme.onHeroFaint
                     font.family: Theme.fontFamily
                     font.pixelSize: 11
-                    font.letterSpacing: 1
+                    font.letterSpacing: 1.8
                 }
             }
         }
@@ -866,24 +1302,38 @@ ApplicationWindow {
         anchors.horizontalCenter: parent.horizontalCenter
         anchors.bottom: parent.bottom
         anchors.bottomMargin: 24
-        width: Math.min(560, parent.width - 48)
-        height: storageNoticeText.implicitHeight + 20
-        radius: Theme.radiusControl
-        color: Theme.dangerSoft
+        width: Math.min(600, parent.width - 48)
+        height: storageNoticeText.implicitHeight + 24
+        radius: 16
+        color: Theme.inkElevated
+        border.width: 1
+        border.color: Theme.withAlpha(Theme.cinnabar, 0.62)
         visible: window.storageNotice.length > 0
         z: 98900
 
+        Rectangle {
+            width: 4
+            height: Math.max(10, parent.height - 16)
+            radius: 2
+            anchors.left: parent.left
+            anchors.leftMargin: 11
+            anchors.verticalCenter: parent.verticalCenter
+            color: Theme.cinnabar
+        }
+
         Text {
             id: storageNoticeText
-            anchors.fill: parent
-            anchors.margins: 10
+            anchors.left: parent.left
+            anchors.leftMargin: 28
+            anchors.right: parent.right
+            anchors.rightMargin: 18
+            anchors.verticalCenter: parent.verticalCenter
             text: window.storageNotice
-            color: Theme.danger
+            color: Theme.onHero
             font.family: Theme.fontFamily
             font.pixelSize: Theme.fontCaption
             wrapMode: Text.WordWrap
             horizontalAlignment: Text.AlignHCenter
-            verticalAlignment: Text.AlignVCenter
         }
     }
 
@@ -915,38 +1365,21 @@ ApplicationWindow {
     }
 
     // ═════════════════════════════════════════════════════════════
-    // AI 请求诊断弹窗：NET_* / API_* 失败时由 AiManager 通知
-    // ═════════════════════════════════════════════════════════════
-    DiagnosisDialog {
-        id: diagnosisDialog
-
-        anchors.fill: windowPanel
-        z: 99500
-    }
-
-    Connections {
-        target: backendBridge.aiManager
-
-        function onDiagnosisRequested(message) {
-            diagnosisDialog.openWith(message)
-        }
-    }
-
-    // ═════════════════════════════════════════════════════════════
     // 侧栏图标
     // ═════════════════════════════════════════════════════════════
     component NavIcon: Canvas {
         id: icon
 
-        width: 26
-        height: 26
+        width: 24
+        height: 24
 
         property int kind: 0
-        property color strokeColor: Theme.textSecondary
+        property color strokeColor: Theme.onHeroMuted
         property real strokeWidth: 1.6
 
         onKindChanged: requestPaint()
         onStrokeColorChanged: requestPaint()
+        onStrokeWidthChanged: requestPaint()
         Component.onCompleted: requestPaint()
 
         onPaint: {
@@ -1098,7 +1531,7 @@ ApplicationWindow {
         id: nav
 
         width: Theme.sidebarWidth
-        height: 68
+        height: 62
 
         property bool selected: false
         property int iconKind: 0
@@ -1115,21 +1548,64 @@ ApplicationWindow {
             }
         }
 
+        // 选中柔和光晕
         Rectangle {
             id: navHalo
-            width: 58
-            height: 58
-            radius: Theme.radiusCard
-            anchors.centerIn: parent
-            color: nav.selected
-                   ? Theme.primarySoft
-                   : (navMouse.containsMouse ? Theme.fill : Theme.transparent)
-            scale: navMouse.pressed
-                   ? 0.94
-                   : (navMouse.containsMouse ? 1.02 : 1.0)
 
-            Behavior on color {
-                ColorAnimation {
+            anchors.centerIn: parent
+            width: 82
+            height: 58
+            radius: 28
+            color: Theme.withAlpha(Theme.goldBright, 0.11)
+            opacity: nav.selected ? 1.0 : 0.0
+
+            Behavior on opacity {
+                OpacityAnimator {
+                    duration: Theme.durationNormal
+                    easing.type: Easing.OutCubic
+                }
+            }
+        }
+
+        // 悬停底
+        Rectangle {
+            id: navHoverBg
+
+            anchors.centerIn: parent
+            width: 68
+            height: 54
+            radius: 18
+            color: Theme.withAlpha(Theme.onHero, 0.08)
+            opacity: !nav.selected && navMouse.containsMouse ? 1.0 : 0.0
+
+            Behavior on opacity {
+                OpacityAnimator {
+                    duration: Theme.durationFast
+                    easing.type: Easing.OutCubic
+                }
+            }
+        }
+
+        // 选中胶囊：青玉渐变 + 鎏金细边
+        Rectangle {
+            id: navSelectedBg
+
+            anchors.centerIn: parent
+            width: 68
+            height: 54
+            radius: 18
+            gradient: Gradient {
+                orientation: Gradient.Vertical
+                GradientStop { position: 0.0; color: "#2C8A79" }
+                GradientStop { position: 1.0; color: "#17584F" }
+            }
+            border.width: 1
+            border.color: Theme.withAlpha(Theme.goldBright, 0.60)
+            opacity: nav.selected ? 1.0 : 0.0
+            scale: nav.selected ? 1.0 : 0.94
+
+            Behavior on opacity {
+                OpacityAnimator {
                     duration: Theme.durationFast
                     easing.type: Easing.OutCubic
                 }
@@ -1137,6 +1613,58 @@ ApplicationWindow {
 
             Behavior on scale {
                 ScaleAnimator {
+                    duration: Theme.durationFast
+                    easing.type: Easing.OutCubic
+                }
+            }
+
+            // 顶部高光
+            Rectangle {
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.top: parent.top
+                anchors.leftMargin: 12
+                anchors.rightMargin: 12
+                height: 1
+                color: Theme.withAlpha(Theme.onHero, 0.35)
+            }
+        }
+
+        // 左侧金色指示条 + 光点
+        Rectangle {
+            id: navIndicatorGlow
+
+            width: 8
+            height: 30
+            radius: 4
+            anchors.left: parent.left
+            anchors.leftMargin: 3
+            anchors.verticalCenter: parent.verticalCenter
+            color: Theme.withAlpha(Theme.goldBright, 0.20)
+            opacity: nav.selected ? 1.0 : 0.0
+
+            Behavior on opacity {
+                OpacityAnimator {
+                    duration: Theme.durationFast
+                    easing.type: Easing.OutCubic
+                }
+            }
+        }
+
+        Rectangle {
+            id: navIndicator
+
+            width: 3
+            height: 24
+            radius: 1.5
+            anchors.left: parent.left
+            anchors.leftMargin: 5
+            anchors.verticalCenter: parent.verticalCenter
+            color: Theme.goldBright
+            opacity: nav.selected ? 1.0 : 0.0
+
+            Behavior on opacity {
+                OpacityAnimator {
                     duration: Theme.durationFast
                     easing.type: Easing.OutCubic
                 }
@@ -1150,18 +1678,19 @@ ApplicationWindow {
 
             Item {
                 width: parent.width
-                height: 26
+                height: 24
 
                 NavIcon {
                     anchors.centerIn: parent
-                    width: 26
-                    height: 26
+                    width: 24
+                    height: 24
                     kind: nav.iconKind
+                    strokeWidth: nav.selected ? 1.85 : 1.6
                     strokeColor: nav.selected
-                                 ? Theme.primary
+                                 ? Theme.goldBright
                                  : (navMouse.containsMouse
-                                    ? Theme.textPrimary
-                                    : Theme.textSecondary)
+                                    ? Theme.onHero
+                                    : Theme.onHeroMuted)
                 }
             }
 
@@ -1169,10 +1698,13 @@ ApplicationWindow {
                 width: parent.width
                 text: nav.label
                 horizontalAlignment: Text.AlignHCenter
-                color: nav.selected ? Theme.primary : Theme.textSecondary
+                color: nav.selected
+                       ? Theme.onHero
+                       : (navMouse.containsMouse ? Theme.onHero : Theme.onHeroMuted)
                 font.family: Theme.fontFamily
-                font.pixelSize: 13
+                font.pixelSize: 12
                 font.weight: nav.selected ? Font.DemiBold : Font.Normal
+                font.letterSpacing: nav.selected ? 0.8 : 0.3
 
                 Behavior on color {
                     ColorAnimation {
@@ -1216,10 +1748,12 @@ ApplicationWindow {
         Rectangle {
             id: controlBackground
             anchors.fill: parent
-            radius: 10
-            color: mouse.containsMouse
-                   ? (control.danger ? Theme.dangerHover : Theme.fill)
-                   : Theme.transparent
+            radius: 9
+            color: (control.danger && mouse.containsMouse)
+                   ? Theme.cinnabar
+                   : (mouse.containsMouse
+                      ? Theme.withAlpha(Theme.onHero, 0.10)
+                      : Theme.transparent)
             scale: mouse.pressed ? 0.94 : 1.0
 
             Behavior on color {
@@ -1245,8 +1779,10 @@ ApplicationWindow {
                 property int kind: control.iconKind
                 property bool showRestore: control.restore
                 property color iconColor: (control.danger && mouse.containsMouse)
-                                          ? Theme.white
-                                          : Theme.textPrimary
+                                          ? Theme.onHero
+                                          : (mouse.containsMouse
+                                             ? Theme.onHero
+                                             : Theme.onHeroMuted)
 
                 onKindChanged: requestPaint()
                 onShowRestoreChanged: requestPaint()
@@ -1255,9 +1791,10 @@ ApplicationWindow {
 
                 onPaint: {
                     var ctx = getContext("2d")
+                    ctx.setTransform(1, 0, 0, 1, 0, 0)
                     ctx.clearRect(0, 0, width, height)
                     ctx.strokeStyle = iconColor
-                    ctx.lineWidth = 1.25
+                    ctx.lineWidth = 1.3
                     ctx.lineCap = "round"
                     ctx.lineJoin = "round"
 

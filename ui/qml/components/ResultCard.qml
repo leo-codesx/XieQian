@@ -4,11 +4,14 @@ import QtQuick.Window
 import ".."
 
 /*!
-    中奖贺卡。
-    - 全屏半透明遮罩 + 白色大圆角弹窗
-    - 单人中奖大字号渐变姓名；多人中奖网格排列
-    - 姓名下方随机展示一句本地语录
-    - “关闭”与“继续抽奖”两个动作
+    中奖贺卡 · 墨玉金签版。
+    - 全屏墨色半透明遮罩 + 径向金/青光晕 + 开场中心光爆
+    - 暖白宣纸贺卡：双层金线、朱砂「好运」角饰、顶部「签」印、小标题与副文案
+    - 单人中奖超大渐变姓名；多人中奖网格（≤4 人 2 列、5 人以上 3 列，超高可滚动）
+    - 三段式庆典飘带：长缎带 / 纸屑 / 金箔粒子，错峰下落，3.4s 后整层卸载
+    - 主按钮「再抽一次」朱砂→暖金渐变，次按钮「收下好运」
+    公开接口保持：opened / winnerNames / quote / multi / open(names) / close() /
+    continueDrawing() / closeRequested / continueRequested。
 */
 Item {
     id: resultCard
@@ -16,122 +19,77 @@ Item {
     property var winnerNames: []
     property bool opened: false
     property string quote: ""
-    // AI 颁奖词状态：仅在用户点击按钮后请求，绝不后台静默调用
-    property string speech: ""
-    property bool speechBusy: false
-    property string speechError: ""
 
-    readonly property var quotes: [
-        "命运的齿轮开始转动",
-        "你就是今日的幸运星",
-        "远潮藏诗，此刻为你",
-        "所有伏笔，都在这一刻揭晓",
-        "光落在你身上，刚好",
-        "好运正在加速赶来",
-        "这一签，是宇宙偷偷偏爱你",
-        "风起时，答案已经有了",
-        "你从人海里，被点名成为惊喜",
-        "今天的运气，是限量款",
-        "把平凡的一刻，过成小庆典",
-        "心里有花，签上有光",
-        "这是属于你的高光三秒钟",
-        "恰好的时间，恰好的你",
-        "签筒很诚实，它说就是你",
-        "请查收这份突如其来的好运",
-        "你被幸运轻轻地拍了拍",
-        "万事胜意，从这一刻开始",
-        "星光不问赶路人，时光不负有心人",
-        "愿你此后所遇，皆是温柔",
-        "幸运没有剧本，却偏偏选中你",
-        "掌声给到这位天选之人",
-        "概率很小，你很大",
-        "选中你的那一下，连风都在鼓掌",
-        "这一刻，签文为你折返",
-        "好事发生，正在加载 100%",
-        "你今天的运气，超标了",
-        "这一签，藏着小小的盛大",
-        "人间值得，你也值得",
-        "云端有信，落款是你",
-        "你的名字，是今天的答案",
-        "好运不是偶然，是你值得",
-        "请收下这份不讲道理的偏爱",
-        "生活偶尔发糖，这次发给了你",
-        "被选中的瞬间，世界安静了一秒",
-        "山海有归期，好运有回音",
-        "你一笑，签就亮了",
-        "这一刻，请允许自己得意一下",
-        "有风自南，吹来你的好运",
-        "这只是开始，后面还有更多",
-        "你是这份名单里最亮的注脚",
-        "灯亮起，主角是你",
-        "世界很大，幸运刚好路过你",
-        "签上有名，心里有光",
-        "把今天，记成一个小小的纪念日",
-        "被幸运点名，记得答“到”",
-        "你的好运，正在派送中",
-        "好事成双，先来一半",
-        "星河滚烫，你是人间理想",
-        "这一刻，山川都替你高兴",
-        "你是概率里的浪漫",
-        "抬头看，幸运正朝你走来",
-        "今天的小确幸，署名是你",
-        "生活的彩蛋，刚好砸中你",
-        "不必谦虚，这次就是你",
-        "风把你吹到了答案这一页",
-        "世界偷偷奖励了认真生活的你",
-        "被选中的感觉，还不错吧",
-        "一盏灯为你亮，一签为你留",
-        "愿这份惊喜，抵得过所有疲惫",
-        "好运有迹可循，线索是你的名字",
-        "选中你，是今天最顺的事",
-        "你走过的路，都算数",
-        "命运敲门时，你刚好在家",
-        "这一签，祝你万事顺遂",
-        "幸运正在你的名字上停留",
-        "请保持微笑，你被好运看中了",
-        "生活偶尔偏心，这次偏向你",
-        "人群之中，光先找到了你",
-        "你值得所有不期而遇的欢喜",
-        "这一刻，请把好运据为己有",
-        "有请今日份的幸运儿",
-        "你被写进了今天的温柔里",
-        "一签落地，万事可期",
-        "风会记得你今天的笑",
-        "愿你所求皆如愿，所行皆坦途",
-        "被光选中的人，不必低头",
-        "这份运气，请慢慢用",
-        "你出现的时候，答案就出现了",
-        "今日签文：宜得意，宜欢喜",
-        "恭喜你，成为今日的小概率事件",
-        "这一下，抽出了整个春天",
-        "好运已在路上，请保持开机",
-        "你是被时光温柔以待的人",
-        "山高水长，好运常在",
-        "请把这份惊喜，讲给喜欢的人听",
-        "你在名单里，也在星光里",
-        "这个瞬间，值得被记住",
-        "愿你有好运气，也有好心情",
-        "今日份的浪漫，由你签收",
-        "被选中的一秒，值得庆祝一天",
-        "所有等待，都在此刻有了回音",
-        "你一笑，整间教室都亮了",
-        "这一签，签的是心想事成",
-        "好运不请自来，主角刚好是你",
-        "请允许今天，为你多亮一盏灯",
-        "你在的地方，就是好运的方向",
-        "愿这份小小幸运，陪你很久",
-        "恭喜，你被今天格外喜欢",
-        "命运的签，正好落在你手心"
-    ]
+    readonly property bool motionEnabled: {
+        if (typeof backendBridge !== "undefined" && backendBridge)
+            return backendBridge.motionEnabled !== false
+        return true
+    }
 
     readonly property bool multi: winnerNames.length > 1
     readonly property int columns: winnerNames.length <= 4 ? 2 : 3
     readonly property string firstWinner: winnerNames.length > 0 ? winnerNames[0] : ""
-    // 标题文案与彩带色板抽成常量：避免 delegate 内重复拼接字符串 / 每次求值重建数组
+
     readonly property string titleLabel: multi
-                                        ? "共 " + winnerNames.length + " 位被选中"
-                                        : "已 被 选 中"
-    readonly property var confettiColors: ["#3B8BF6", "#2ED4A5", "#FFD600", "#FF6D00", "#F54A45", "#B36BFF"]
+                                        ? "共 " + winnerNames.length + " 位 · 好运签收"
+                                        : "这一签，落定是你"
+    readonly property string subtitleLabel: "好运已签收 · 掌声送给被选中的你"
+
+    readonly property real cardWidth: multi
+                                      ? Math.min(780, resultCard.width - 80)
+                                      : Math.min(560, resultCard.width - 80)
+
+    readonly property var quotes: [
+        "签上有名，心里有光",
+        "这一签，落定是你",
+        "好运已签收，欢喜正当时",
+        "山河远阔，恰逢好运",
+        "一签落地，万事可期",
+        "风起时，答案有了落款",
+        "你被写进今天的温柔里",
+        "请查收这份不期而遇的欢喜",
+        "今日签文：宜得意，宜欢喜",
+        "星光落款，名字是你",
+        "人群之中，光先找到了你",
+        "被选中的一秒，值得庆祝一天",
+        "好运不讲道理，却偏爱值得的人",
+        "这一刻，连风都在为你鼓掌",
+        "签筒很诚实，它说就是你",
+        "山海有归期，好运有回音",
+        "把这一刻，记成小小的纪念日",
+        "抬头看，幸运正朝你走来",
+        "愿你所求皆如愿，所行皆坦途",
+        "云中有信，落款是你",
+        "所有伏笔，都在此刻揭晓",
+        "你一笑，整间教室都亮了",
+        "好运正在派送，请保持好心情",
+        "你是今日份的小确幸",
+        "这一签，签的是心想事成",
+        "被光选中的人，不必低头",
+        "好事发生，正在加载 100%",
+        "愿你此后所遇，皆是温柔",
+        "世界的彩蛋，刚好砸中你",
+        "请收下这份不讲道理的偏爱",
+        "这一刻，请允许自己得意一下",
+        "风把你吹到了答案这一页",
+        "灯亮起，主角是你",
+        "好运有迹可循，线索是你的名字",
+        "你出现的时候，答案就出现了",
+        "把平凡的一刻，过成小庆典",
+        "选中你，是今天最顺的事",
+        "愿这份惊喜，抵得过所有疲惫",
+        "这一签，藏着小小的盛大",
+        "请保持微笑，你被好运看中了"
+    ]
+
+    // 三段式彩带色板：长缎带用渐变（上亮 / 中段 / 尾段），金箔与纸屑用暖色系
+    readonly property var ribbonTops: ["#FBF0D6", "#F4B3A4", "#A9E0D2", "#FDFBF4", "#B9D3E4"]
+    readonly property var ribbonMids: ["#E7BD79", "#C95743", "#2F917C", "#EFE3C8", "#3D7FA1"]
+    readonly property var ribbonBottoms: ["#B4833C", "#8E2F24", "#17584F", "#CDB98F", "#1E4A60"]
+    readonly property var confettiColors: [
+        "#E7BD79", "#C08F4B", "#BD4736", "#C95743",
+        "#2F917C", "#2B6E8F", "#F3E3BE", "#6B3F5E"
+    ]
 
     opacity: opened ? 1.0 : 0.0
     visible: opacity > 0.001
@@ -141,6 +99,7 @@ Item {
     signal continueRequested()
 
     Behavior on opacity {
+        enabled: resultCard.motionEnabled
         NumberAnimation {
             duration: Theme.durationNormal
             easing.type: Easing.OutCubic
@@ -159,38 +118,19 @@ Item {
 
         winnerNames = list
         quote = quotes[Math.floor(Math.random() * quotes.length)]
-        speech = ""
-        speechBusy = false
-        speechError = ""
         opened = true
 
         if (Window.window && typeof Window.window.playWin === "function")
             Window.window.playWin()
 
-        // 彩带只在弹出瞬间撒一次，2 秒后整层卸载
-        confettiLoader.active = true
-        confettiTimer.restart()
-    }
-
-    function requestSpeech() {
-        if (speechBusy || firstWinner.length === 0)
-            return
-
-        if (!backendBridge.hasAIConfig()) {
-            aiKeyDialog.open()
-            return
-        }
-
-        speechBusy = true
-        speechError = ""
-        speech = ""
-        backendBridge.aiManager.generateAwardSpeech(firstWinner)
+        startCelebration()
     }
 
     function close() {
         if (!opened)
             return
         opened = false
+        stopCelebration()
         closeRequested()
     }
 
@@ -198,92 +138,50 @@ Item {
         if (!opened)
             return
         opened = false
+        stopCelebration()
         continueRequested()
+    }
+
+    function startCelebration() {
+        celebrationTimer.stop()
+        celebrationLoader.active = false
+        burstAnimation.stop()
+        burst.visible = false
+
+        if (!motionEnabled)
+            return
+
+        // 开场中心光爆：一次 Canvas，缩放 + 淡出后隐藏
+        burst.opacity = 0.0
+        burst.scale = 0.62
+        burst.visible = true
+        burst.requestPaint()
+        burstAnimation.restart()
+
+        // 彩带延后一帧挂载：连续「再抽一次」时也能完整重播
+        Qt.callLater(function() {
+            if (!resultCard.opened)
+                return
+            celebrationLoader.active = true
+            celebrationTimer.restart()
+        })
+    }
+
+    function stopCelebration() {
+        celebrationTimer.stop()
+        celebrationLoader.active = false
+        burstAnimation.stop()
+        burst.visible = false
     }
 
     Keys.onEscapePressed: resultCard.close()
 
     // ─────────────────────────────────────────────────────────────
-    // 中奖彩带：纯 QML 矩形 + 位移动画，不依赖 QtQuick.Particles
+    // 遮罩 + 径向光晕
     // ─────────────────────────────────────────────────────────────
-    Loader {
-        id: confettiLoader
-
-        anchors.fill: parent
-        z: 10
-        active: false
-        sourceComponent: confettiComponent
-    }
-
-    Timer {
-        id: confettiTimer
-        interval: 3000
-        repeat: false
-        onTriggered: confettiLoader.active = false
-    }
-
-    Component {
-        id: confettiComponent
-
-        Item {
-            id: confettiField
-
-            anchors.fill: parent
-
-            Repeater {
-                model: 90
-
-                delegate: Rectangle {
-                    id: ribbon
-
-                    readonly property real startX: ((index * 97) % 100) / 100 * confettiField.width
-
-                    x: startX
-                    y: -24
-                    width: 6
-                    height: 18
-                    radius: 1.5
-                    transformOrigin: Item.Center
-                    color: resultCard.confettiColors[index % 6]
-
-                    // 横向飘移
-                    property real drift: 0
-                    transform: Translate { x: ribbon.drift }
-
-                    // 90 条彩带 × 约 2.6s：y 位移交给渲染线程，
-                    // 避免贺卡弹出这一帧最忙的时候主线程每帧写 90 次属性
-                    YAnimator on y {
-                        running: true
-                        from: -24
-                        to: confettiField.height + 40
-                        duration: 2000 + (index % 5) * 260
-                        easing.type: Easing.InQuad
-                    }
-
-                    NumberAnimation on drift {
-                        running: true
-                        from: 0
-                        to: (index % 2 === 0 ? 1 : -1) * (18 + (index % 5) * 14)
-                        duration: 1600 + (index % 7) * 140
-                        easing.type: Easing.InOutSine
-                    }
-
-                    RotationAnimator on rotation {
-                        from: 0
-                        to: 360 * (index % 2 === 0 ? 1 : -1)
-                        duration: 900 + (index % 4) * 220
-                        loops: Animation.Infinite
-                        running: true
-                    }
-                }
-            }
-        }
-    }
-
-    // 全屏遮罩
     Rectangle {
         anchors.fill: parent
-        color: Theme.overlay
+        color: Theme.withAlpha(Theme.ink, 0.86)
 
         MouseArea {
             anchors.fill: parent
@@ -291,48 +189,224 @@ Item {
         }
     }
 
-    // 贺卡：纯白大圆角 + 1px 发丝描边（不再叠投影层，避免整层重合成掉帧）
+    Canvas {
+        id: backdrop
+
+        anchors.fill: parent
+
+        onWidthChanged: requestPaint()
+        onHeightChanged: requestPaint()
+        Component.onCompleted: requestPaint()
+
+        onPaint: {
+            if (width <= 0 || height <= 0)
+                return
+
+            var ctx = getContext("2d")
+            ctx.setTransform(1, 0, 0, 1, 0, 0)
+            ctx.clearRect(0, 0, width, height)
+
+            var cx = width / 2
+            var cy = height / 2
+
+            // 中心暖金 + 外圈青玉的径向光晕
+            var glow = ctx.createRadialGradient(cx, cy, 0, cx, cy, Math.max(width, height) * 0.62)
+            glow.addColorStop(0.0, "rgba(231,189,121,0.30)")
+            glow.addColorStop(0.30, "rgba(30,110,99,0.18)")
+            glow.addColorStop(0.62, "rgba(11,33,31,0.08)")
+            glow.addColorStop(1.0, "rgba(11,33,31,0)")
+            ctx.fillStyle = glow
+            ctx.fillRect(0, 0, width, height)
+
+            // 同心金环
+            for (var ring = 0; ring < 3; ++ring) {
+                ctx.beginPath()
+                ctx.arc(cx, cy, Math.min(width, height) * (0.30 + ring * 0.07), 0, Math.PI * 2)
+                ctx.lineWidth = ring === 0 ? 1.4 : 1.0
+                ctx.strokeStyle = ring === 0 ? "rgba(231,189,121,0.22)"
+                                             : "rgba(231,189,121,0.09)"
+                ctx.stroke()
+            }
+
+            // 稀疏星点
+            for (var i = 0; i < 34; ++i) {
+                var sx = ((i * 7919 + 43) % 9973) / 9973 * width
+                var sy = ((i * 104729 + 29) % 9967) / 9967 * height
+                var r = 1.0 + (i % 3) * 0.6
+                ctx.beginPath()
+                ctx.arc(sx, sy, r, 0, Math.PI * 2)
+                ctx.fillStyle = i % 4 === 0 ? "rgba(231,189,121,0.42)"
+                                            : "rgba(255,248,232,0.20)"
+                ctx.fill()
+            }
+        }
+    }
+
+    // 开场中心光爆：放射线 + 光核
+    Canvas {
+        id: burst
+
+        anchors.centerIn: parent
+        width: 700
+        height: 700
+        visible: false
+        opacity: 0
+        scale: 0.62
+        z: 2
+
+        onPaint: {
+            if (width <= 0 || height <= 0)
+                return
+
+            var ctx = getContext("2d")
+            ctx.setTransform(1, 0, 0, 1, 0, 0)
+            ctx.clearRect(0, 0, width, height)
+
+            var cx = width / 2
+            var cy = height / 2
+            var maxR = Math.min(width, height) * 0.46
+
+            var core = ctx.createRadialGradient(cx, cy, 0, cx, cy, maxR * 0.62)
+            core.addColorStop(0.0, "rgba(255,244,214,0.75)")
+            core.addColorStop(0.32, "rgba(231,189,121,0.30)")
+            core.addColorStop(0.68, "rgba(30,110,99,0.12)")
+            core.addColorStop(1.0, "rgba(30,110,99,0)")
+            ctx.fillStyle = core
+            ctx.fillRect(0, 0, width, height)
+
+            // 放射线：长短交错，头粗尾细
+            for (var i = 0; i < 36; ++i) {
+                var angle = i * Math.PI * 2 / 36
+                var inner = maxR * (0.16 + (i % 3) * 0.03)
+                var outer = maxR * (0.66 + (i % 5) * 0.07)
+                var spread = 0.012 + (i % 3) * 0.006
+                var ray = ctx.createLinearGradient(cx + Math.cos(angle) * inner,
+                                                   cy + Math.sin(angle) * inner,
+                                                   cx + Math.cos(angle) * outer,
+                                                   cy + Math.sin(angle) * outer)
+                ray.addColorStop(0.0, i % 4 === 0 ? "rgba(255,246,220,0.70)"
+                                                  : "rgba(231,189,121,0.46)")
+                ray.addColorStop(1.0, "rgba(231,189,121,0)")
+
+                ctx.beginPath()
+                ctx.moveTo(cx + Math.cos(angle - spread) * inner,
+                           cy + Math.sin(angle - spread) * inner)
+                ctx.lineTo(cx + Math.cos(angle) * outer,
+                           cy + Math.sin(angle) * outer)
+                ctx.lineTo(cx + Math.cos(angle + spread) * inner,
+                           cy + Math.sin(angle + spread) * inner)
+                ctx.closePath()
+                ctx.fillStyle = ray
+                ctx.fill()
+            }
+
+            // 外圈光环
+            ctx.beginPath()
+            ctx.arc(cx, cy, maxR * 0.58, 0, Math.PI * 2)
+            ctx.lineWidth = 2
+            ctx.strokeStyle = "rgba(255,246,220,0.30)"
+            ctx.stroke()
+
+            ctx.beginPath()
+            ctx.arc(cx, cy, maxR * 0.72, 0, Math.PI * 2)
+            ctx.lineWidth = 1
+            ctx.strokeStyle = "rgba(231,189,121,0.20)"
+            ctx.stroke()
+        }
+    }
+
+    ParallelAnimation {
+        id: burstAnimation
+
+        NumberAnimation {
+            target: burst
+            property: "scale"
+            from: 0.62
+            to: 1.36
+            duration: 900
+            easing.type: Easing.OutCubic
+        }
+
+        NumberAnimation {
+            target: burst
+            property: "opacity"
+            from: 0.95
+            to: 0.0
+            duration: 900
+            easing.type: Easing.OutCubic
+        }
+
+        onFinished: burst.visible = false
+    }
+
+    // ─────────────────────────────────────────────────────────────
+    // 贺卡：暖白宣纸 + 双层金线 + 朱砂角饰
+    // ─────────────────────────────────────────────────────────────
     Rectangle {
         id: card
 
+        readonly property real contentWidth: width - 68
+
         anchors.centerIn: parent
-        width: resultCard.multi
-               ? Math.min(780, resultCard.width - 80)
-               : Math.min(540, resultCard.width - 80)
-        readonly property real contentHeight: 28 + titleText.implicitHeight + 18
-                                              + bodyColumn.implicitHeight
-                                              + 24 + 44 + 28
-        height: Math.min(resultCard.height - 48, Math.max(320, contentHeight))
-        radius: Theme.radiusDialog
-        color: Theme.surface
+        width: resultCard.cardWidth
+        height: Math.min(resultCard.height - 32, Math.max(320, 28 + content.implicitHeight))
+        radius: 24
+        gradient: Theme.paperGradient
         border.width: 1
-        border.color: Theme.hairline
-        scale: resultCard.opened ? 1.0 : 0.96
+        border.color: Theme.withAlpha(Theme.gold, 0.68)
+        scale: resultCard.motionEnabled && !resultCard.opened ? 0.94 : 1.0
+        z: 5
 
         Behavior on scale {
+            enabled: resultCard.motionEnabled
             NumberAnimation {
                 duration: 320
                 easing.type: Easing.OutCubic
             }
         }
 
+        // 接收卡片区域内的点击，避免穿透到遮罩关闭
         MouseArea {
             anchors.fill: parent
             onClicked: {}
         }
 
-        // 顶部标题
-        Text {
-            id: titleText
+        // 内层金线（与卡片描边组成双层金线）
+        Rectangle {
+            anchors.fill: parent
+            anchors.margins: 8
+            radius: 17
+            color: Theme.transparent
+            border.width: 1
+            border.color: Theme.withAlpha(Theme.gold, 0.30)
+        }
 
-            anchors.top: parent.top
-            anchors.topMargin: 28
-            anchors.horizontalCenter: parent.horizontalCenter
-            text: resultCard.titleLabel
-            color: Theme.primary
-            font.family: Theme.fontFamily
-            font.pixelSize: Theme.fontMicro
-            font.letterSpacing: 4
+        // 左上朱砂「好运」角饰
+        Rectangle {
+            width: 36
+            height: 36
+            radius: 9
+            x: 22
+            y: 20
+            rotation: -7
+            z: 2
+            gradient: Gradient {
+                orientation: Gradient.Vertical
+                GradientStop { position: 0.0; color: "#C95743" }
+                GradientStop { position: 1.0; color: "#A13A2C" }
+            }
+            border.width: 1
+            border.color: Theme.withAlpha(Theme.goldBright, 0.85)
+
+            Text {
+                anchors.centerIn: parent
+                text: "好运"
+                color: Theme.onHero
+                font.family: Theme.fontFamily
+                font.pixelSize: 12
+                font.weight: Font.Bold
+                font.letterSpacing: 0.5
+            }
         }
 
         // 关闭按钮
@@ -341,13 +415,18 @@ Item {
             height: 32
             anchors.top: parent.top
             anchors.right: parent.right
-            anchors.topMargin: 18
-            anchors.rightMargin: 18
+            anchors.topMargin: 15
+            anchors.rightMargin: 15
+            z: 3
 
             Rectangle {
                 anchors.fill: parent
                 radius: 16
-                color: closeMouse.containsMouse ? Theme.surfaceAlt : Theme.transparent
+                color: closeMouse.containsMouse ? Theme.surfacePressed : Theme.transparent
+                border.width: 1
+                border.color: closeMouse.containsMouse
+                              ? Theme.withAlpha(Theme.gold, 0.55)
+                              : Theme.withAlpha(Theme.gold, 0.28)
 
                 Behavior on color {
                     ColorAnimation {
@@ -375,161 +454,586 @@ Item {
         }
 
         Column {
-            id: bodyColumn
+            id: content
 
-            anchors.top: titleText.bottom
-            anchors.topMargin: 18
             anchors.left: parent.left
             anchors.right: parent.right
+            anchors.top: parent.top
             anchors.leftMargin: 34
             anchors.rightMargin: 34
-            spacing: 14
+            anchors.topMargin: 28
+            spacing: 0
 
-            // 单人：大字号渐变姓名
-            GradientName {
-                width: parent.width
-                height: resultCard.multi ? 0 : 84
-                visible: !resultCard.multi
-                text: resultCard.firstWinner
-                fontPixelSize: 56
-            }
-
-            // 多人：网格姓名
+            // ── 顶部「签」印 ──
             Item {
                 width: parent.width
-                height: resultCard.multi ? winnerGrid.height + 4 : 0
+                height: 72
+
+                Rectangle {
+                    anchors.centerIn: parent
+                    width: 72
+                    height: 72
+                    radius: 36
+                    color: Theme.transparent
+                    border.width: 1
+                    border.color: Theme.withAlpha(Theme.gold, 0.34)
+                }
+
+                Rectangle {
+                    anchors.centerIn: parent
+                    width: 58
+                    height: 58
+                    radius: 29
+                    gradient: Theme.goldGradient
+                    border.width: 1
+                    border.color: Theme.withAlpha(Theme.goldBright, 0.92)
+
+                    Rectangle {
+                        anchors.centerIn: parent
+                        width: 50
+                        height: 50
+                        radius: 25
+                        gradient: Gradient {
+                            orientation: Gradient.Vertical
+                            GradientStop { position: 0.0; color: "#C95743" }
+                            GradientStop { position: 1.0; color: "#9F382B" }
+                        }
+                        border.width: 1
+                        border.color: Theme.withAlpha(Theme.goldBright, 0.55)
+
+                        Text {
+                            anchors.centerIn: parent
+                            text: "签"
+                            color: Theme.onHero
+                            font.family: Theme.fontFamily
+                            font.pixelSize: 24
+                            font.weight: Font.Bold
+                        }
+                    }
+                }
+            }
+
+            Item { width: 1; height: 6 }
+
+            // ── 小标 ──
+            Item {
+                width: parent.width
+                height: 16
+
+                Text {
+                    id: eyebrowText
+
+                    anchors.centerIn: parent
+                    text: "XIE QIAN · 好运签"
+                    color: Theme.gold
+                    font.family: Theme.fontFamily
+                    font.pixelSize: Theme.fontMicro
+                    font.weight: Theme.weightDemiBold
+                    font.letterSpacing: 2.6
+                }
+
+                Rectangle {
+                    anchors.left: parent.left
+                    anchors.right: eyebrowText.left
+                    anchors.rightMargin: 12
+                    anchors.verticalCenter: parent.verticalCenter
+                    height: 1
+                    color: Theme.withAlpha(Theme.gold, 0.40)
+                }
+
+                Rectangle {
+                    anchors.left: eyebrowText.right
+                    anchors.leftMargin: 12
+                    anchors.right: parent.right
+                    anchors.verticalCenter: parent.verticalCenter
+                    height: 1
+                    color: Theme.withAlpha(Theme.gold, 0.40)
+                }
+            }
+
+            Item { width: 1; height: 8 }
+
+            // ── 标题 ──
+            Text {
+                width: parent.width
+                horizontalAlignment: Text.AlignHCenter
+                text: resultCard.titleLabel
+                color: Theme.textPrimary
+                font.family: Theme.fontFamily
+                font.pixelSize: 27
+                font.weight: Font.Bold
+                font.letterSpacing: 1.6
+            }
+
+            Item { width: 1; height: 6 }
+
+            // ── 副文案 ──
+            Text {
+                width: parent.width
+                horizontalAlignment: Text.AlignHCenter
+                text: resultCard.subtitleLabel
+                color: Theme.textSecondary
+                font.family: Theme.fontFamily
+                font.pixelSize: 13
+                font.letterSpacing: 0.4
+            }
+
+            Item { width: 1; height: 18 }
+
+            // ── 单人：超大渐变姓名 + 金线装饰 ──
+            Item {
+                width: parent.width
+                height: resultCard.multi ? 0 : 108
+                visible: !resultCard.multi
+
+                GradientName {
+                    id: singleName
+
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.top: parent.top
+                    height: 88
+                    text: resultCard.firstWinner
+                    fontPixelSize: 58
+                    startColor: "#1E6E63"
+                    endColor: "#C08F4B"
+                    shadowed: true
+                }
+
+                Item {
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    anchors.top: singleName.bottom
+                    anchors.topMargin: 4
+                    width: 132
+                    height: 12
+
+                    Rectangle {
+                        anchors.left: parent.left
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: 48
+                        height: 1
+                        color: Theme.withAlpha(Theme.gold, 0.62)
+                    }
+
+                    Rectangle {
+                        anchors.centerIn: parent
+                        width: 7
+                        height: 7
+                        radius: 1
+                        rotation: 45
+                        color: Theme.gold
+                    }
+
+                    Rectangle {
+                        anchors.right: parent.right
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: 48
+                        height: 1
+                        color: Theme.withAlpha(Theme.gold, 0.62)
+                    }
+                }
+            }
+
+            // ── 多人：暖白姓名卡网格 ──
+            Item {
+                width: parent.width
+                height: resultCard.multi ? Math.min(winnerGrid.implicitHeight, 232) : 0
                 visible: resultCard.multi
 
-                Grid {
-                    id: winnerGrid
+                Flickable {
+                    id: winnerFlick
 
-                    anchors.horizontalCenter: parent.horizontalCenter
-                    columns: resultCard.columns
-                    spacing: 8
+                    anchors.fill: parent
+                    contentWidth: width
+                    contentHeight: winnerGrid.implicitHeight
+                    clip: true
+                    boundsBehavior: Flickable.StopAtBounds
+                    interactive: contentHeight > height
 
-                    Repeater {
-                        model: resultCard.winnerNames
+                    Grid {
+                        id: winnerGrid
 
-                        delegate: Rectangle {
-                            width: 150
-                            height: 40
-                            radius: 12
-                            color: Theme.surfaceAlt
-                            border.width: 1
-                            border.color: Theme.withAlpha(Theme.primary, 0.10)
+                        x: (winnerFlick.width - implicitWidth) / 2
+                        y: 0
+                        columns: resultCard.columns
+                        spacing: 10
 
-                            GradientName {
-                                anchors.fill: parent
-                                text: modelData
-                                fontPixelSize: 22
+                        Repeater {
+                            model: resultCard.winnerNames
+
+                            delegate: Rectangle {
+                                width: resultCard.columns === 2
+                                       ? Math.min(252, (card.contentWidth - 10) / 2)
+                                       : (card.contentWidth - 20) / 3
+                                height: 48
+                                radius: 14
+                                color: "#FFFDF8"
+                                border.width: 1
+                                border.color: Theme.withAlpha(Theme.gold, 0.46)
+
+                                Rectangle {
+                                    anchors.left: parent.left
+                                    anchors.right: parent.right
+                                    anchors.top: parent.top
+                                    anchors.leftMargin: 12
+                                    anchors.rightMargin: 12
+                                    height: 1
+                                    color: Theme.withAlpha(Theme.white, 0.9)
+                                }
+
+                                GradientName {
+                                    anchors.fill: parent
+                                    text: modelData
+                                    fontPixelSize: 22
+                                    startColor: "#1E6E63"
+                                    endColor: "#B8893A"
+                                }
                             }
                         }
                     }
                 }
             }
 
-            Text {
-                width: parent.width
-                text: resultCard.quote
-                color: Theme.textSecondary
-                font.family: Theme.fontFamily
-                font.pixelSize: Theme.fontCaption
-                horizontalAlignment: Text.AlignHCenter
-                wrapMode: Text.WordWrap
-            }
+            Item { width: 1; height: 16 }
 
-            // AI 颁奖词：点击才请求，无 Key 时弹窗引导去设置
-            Column {
+            // ── 分隔金线 ──
+            Item {
                 width: parent.width
-                spacing: 8
-                visible: !resultCard.multi
+                height: 12
 
                 Rectangle {
-                    width: 158
-                    height: 36
-                    radius: 18
-                    anchors.horizontalCenter: parent.horizontalCenter
-                    color: speechMouse.containsMouse ? Theme.primarySoft : Theme.surfaceAlt
-                    border.width: 1
-                    border.color: Theme.withAlpha(Theme.primary, 0.25)
+                    anchors.left: parent.left
+                    anchors.right: quoteDiamond.left
+                    anchors.rightMargin: 8
+                    anchors.verticalCenter: parent.verticalCenter
+                    height: 1
+                    color: Theme.withAlpha(Theme.gold, 0.36)
+                }
 
-                    Text {
-                        anchors.centerIn: parent
-                        text: resultCard.speechBusy ? "取消" : "AI 撰写颁奖词"
-                        color: Theme.primary
-                        font.family: Theme.fontFamily
-                        font.pixelSize: Theme.fontCaption
-                        font.weight: Font.DemiBold
+                Rectangle {
+                    id: quoteDiamond
+
+                    anchors.centerIn: parent
+                    width: 6
+                    height: 6
+                    radius: 1
+                    rotation: 45
+                    color: Theme.withAlpha(Theme.gold, 0.8)
+                }
+
+                Rectangle {
+                    anchors.left: quoteDiamond.right
+                    anchors.leftMargin: 8
+                    anchors.right: parent.right
+                    anchors.verticalCenter: parent.verticalCenter
+                    height: 1
+                    color: Theme.withAlpha(Theme.gold, 0.36)
+                }
+            }
+
+            Item { width: 1; height: 12 }
+
+            // ── 签文语录 ──
+            Text {
+                width: parent.width
+                horizontalAlignment: Text.AlignHCenter
+                wrapMode: Text.WordWrap
+                text: "「" + resultCard.quote + "」"
+                color: Theme.textSecondary
+                font.family: Theme.fontFamily
+                font.pixelSize: 13
+                font.letterSpacing: 0.4
+                lineHeight: 1.35
+            }
+
+            Item { width: 1; height: 20 }
+
+            // ── 底部动作 ──
+            Item {
+                width: parent.width
+                height: 48
+
+                Row {
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    anchors.verticalCenter: parent.verticalCenter
+                    spacing: 14
+
+                    CardButton {
+                        width: 150
+                        height: 46
+                        text: "收下好运"
+                        primary: false
+                        onClicked: resultCard.close()
                     }
 
-                    MouseArea {
-                        id: speechMouse
-                        anchors.fill: parent
-                        hoverEnabled: true
-                        cursorShape: Qt.PointingHandCursor
-                        onClicked: {
-                            if (resultCard.speechBusy)
-                                backendBridge.aiManager.abort()
-                            else
-                                resultCard.requestSpeech()
+                    CardButton {
+                        width: 184
+                        height: 46
+                        text: "再抽一次"
+                        primary: true
+                        onClicked: resultCard.continueDrawing()
+                    }
+                }
+            }
+
+            Item { width: 1; height: 26 }
+        }
+    }
+
+    // ─────────────────────────────────────────────────────────────
+    // 庆典飘带：长缎带 / 纸屑 / 金箔粒子，纯 Rectangle + Animator
+    // ─────────────────────────────────────────────────────────────
+    Loader {
+        id: celebrationLoader
+
+        anchors.fill: parent
+        z: 12
+        active: false
+        sourceComponent: celebrationComponent
+    }
+
+    Timer {
+        id: celebrationTimer
+        interval: 3400
+        repeat: false
+        onTriggered: celebrationLoader.active = false
+    }
+
+    Component {
+        id: celebrationComponent
+
+        Item {
+            id: celebrationField
+
+            anchors.fill: parent
+
+            // ── 第一层：长缎带（渐变 + 缎面高光 + 横向漂移 + 缓慢翻飞）──
+            Repeater {
+                model: 12
+
+                delegate: Rectangle {
+                    id: ribbon
+
+                    readonly property int slot: index % 5
+                    readonly property real baseRotation: -34 + (index % 5) * 17
+                    readonly property real baseX: ((index * 83 + 17) % 100) / 100 * celebrationField.width
+                    readonly property real delay: (index % 6) * 80 + (index * 37) % 140
+                    readonly property real fallDuration: 2400 + (index % 5) * 120
+                    readonly property real driftTo: (index % 2 === 0 ? 1 : -1) * (40 + (index % 4) * 26)
+
+                    x: baseX
+                    y: -260 - (index % 4) * 50
+                    width: 10 + (index % 4) * 3
+                    height: 96 + (index % 5) * 30
+                    radius: width / 2
+                    gradient: Gradient {
+                        orientation: Gradient.Vertical
+                        GradientStop { position: 0.0; color: resultCard.ribbonTops[ribbon.slot] }
+                        GradientStop { position: 0.45; color: resultCard.ribbonMids[ribbon.slot] }
+                        GradientStop { position: 1.0; color: resultCard.ribbonBottoms[ribbon.slot] }
+                    }
+                    rotation: baseRotation
+                    transformOrigin: Item.Center
+                    opacity: 0.0
+
+                    // 缎面高光条
+                    Rectangle {
+                        x: ribbon.width * 0.22
+                        y: ribbon.height * 0.12
+                        width: Math.max(1.5, ribbon.width * 0.22)
+                        height: ribbon.height * 0.72
+                        radius: width / 2
+                        color: Theme.white
+                        opacity: 0.32
+                    }
+
+                    Timer {
+                        interval: ribbon.delay
+                        running: true
+                        repeat: false
+                        onTriggered: {
+                            ribbon.opacity = 1.0
+                            ribbonFall.start()
+                            ribbonDriftAnim.start()
+                            ribbonSpin.start()
                         }
                     }
-                }
 
-                Text {
-                    width: parent.width
-                    visible: resultCard.speech.length > 0
-                    text: resultCard.speech
-                    horizontalAlignment: Text.AlignHCenter
-                    color: Theme.textPrimary
-                    font.family: Theme.fontFamily
-                    font.pixelSize: Theme.fontBody
-                    wrapMode: Text.WordWrap
-                    maximumLineCount: 4
-                    elide: Text.ElideRight
-                }
+                    YAnimator {
+                        id: ribbonFall
+                        target: ribbon
+                        running: false
+                        from: -260 - (index % 4) * 50
+                        to: celebrationField.height + 160
+                        duration: ribbon.fallDuration
+                        easing.type: Easing.InQuad
+                    }
 
-                Text {
-                    width: parent.width
-                    visible: resultCard.speechError.length > 0
-                    text: resultCard.speechError
-                    horizontalAlignment: Text.AlignHCenter
-                    color: Theme.danger
-                    font.family: Theme.fontFamily
-                    font.pixelSize: Theme.fontMicro
-                    wrapMode: Text.WordWrap
+                    XAnimator {
+                        id: ribbonDriftAnim
+                        target: ribbon
+                        running: false
+                        from: ribbon.baseX
+                        to: ribbon.baseX + ribbon.driftTo
+                        duration: ribbon.fallDuration
+                        easing.type: Easing.InOutSine
+                    }
+
+                    RotationAnimator {
+                        id: ribbonSpin
+                        target: ribbon
+                        running: false
+                        from: ribbon.baseRotation
+                        to: ribbon.baseRotation + (index % 2 === 0 ? 150 : -150)
+                        duration: ribbon.fallDuration
+                        easing.type: Easing.InOutSine
+                    }
                 }
             }
-        }
 
-        // 底部动作
-        Row {
-            anchors.right: parent.right
-            anchors.bottom: parent.bottom
-            anchors.rightMargin: 34
-            anchors.bottomMargin: 28
-            spacing: 12
+            // ── 第二层：纸屑（暖色小方片，带白边高光）──
+            Repeater {
+                model: 28
 
-            CardButton {
-                width: 116
-                height: 44
-                text: "关闭"
-                primary: false
-                onClicked: resultCard.close()
+                delegate: Rectangle {
+                    id: paper
+
+                    readonly property int colorSlot: index % 8
+                    readonly property real baseRotation: (index * 37) % 180
+                    readonly property real baseX: ((index * 71 + 23) % 100) / 100 * celebrationField.width
+                    readonly property real delay: (index % 7) * 60 + (index * 29) % 170
+                    readonly property real fallDuration: 2100 + (index % 5) * 130
+                    readonly property real driftTo: (index % 2 === 0 ? 1 : -1) * (26 + (index % 4) * 26)
+
+                    x: baseX
+                    y: -40 - (index % 3) * 24
+                    width: 6 + (index % 3) * 2.5
+                    height: 9 + (index % 4) * 2.5
+                    radius: 1.6
+                    color: resultCard.confettiColors[paper.colorSlot]
+                    border.width: 1
+                    border.color: Theme.withAlpha(Theme.white, 0.32)
+                    rotation: baseRotation
+                    transformOrigin: Item.Center
+                    opacity: 0.0
+
+                    Timer {
+                        interval: paper.delay
+                        running: true
+                        repeat: false
+                        onTriggered: {
+                            paper.opacity = 0.94
+                            paperFall.start()
+                            paperDriftAnim.start()
+                            paperSpin.start()
+                        }
+                    }
+
+                    YAnimator {
+                        id: paperFall
+                        target: paper
+                        running: false
+                        from: -40 - (index % 3) * 24
+                        to: celebrationField.height + 60
+                        duration: paper.fallDuration
+                        easing.type: Easing.InQuad
+                    }
+
+                    XAnimator {
+                        id: paperDriftAnim
+                        target: paper
+                        running: false
+                        from: paper.baseX
+                        to: paper.baseX + paper.driftTo
+                        duration: paper.fallDuration
+                        easing.type: Easing.InOutSine
+                    }
+
+                    RotationAnimator {
+                        id: paperSpin
+                        target: paper
+                        running: false
+                        from: paper.baseRotation
+                        to: paper.baseRotation + (index % 2 === 0 ? 540 : -540)
+                        duration: paper.fallDuration
+                        easing.type: Easing.Linear
+                    }
+                }
             }
 
-            CardButton {
-                width: 150
-                height: 44
-                text: "继续抽奖"
-                primary: true
-                onClicked: resultCard.continueDrawing()
+            // ── 第三层：金箔粒子（更小更亮，带金边与旋转闪烁）──
+            Repeater {
+                model: 24
+
+                delegate: Rectangle {
+                    id: foil
+
+                    readonly property real baseRotation: (index * 53) % 180
+                    readonly property real baseX: ((index * 53 + 7) % 100) / 100 * celebrationField.width
+                    readonly property real delay: (index % 6) * 55 + (index * 19) % 130
+                    readonly property real fallDuration: 1800 + (index % 5) * 120
+                    readonly property real driftTo: (index % 2 === 0 ? 1 : -1) * (24 + (index % 4) * 22)
+
+                    x: baseX
+                    y: -40 - (index % 4) * 16
+                    width: 4 + (index % 4) * 1.5
+                    height: width * (0.7 + (index % 3) * 0.35)
+                    radius: 1.2
+                    color: index % 3 === 0 ? "#F8E7C2" : (index % 3 === 1 ? "#E7BD79" : "#D2A24A")
+                    border.width: 1
+                    border.color: Theme.withAlpha(Theme.white, 0.55)
+                    rotation: baseRotation
+                    transformOrigin: Item.Center
+                    opacity: 0.0
+
+                    Timer {
+                        interval: foil.delay
+                        running: true
+                        repeat: false
+                        onTriggered: {
+                            foil.opacity = 0.96
+                            foilFall.start()
+                            foilDriftAnim.start()
+                            foilSpin.start()
+                        }
+                    }
+
+                    YAnimator {
+                        id: foilFall
+                        target: foil
+                        running: false
+                        from: -40 - (index % 4) * 16
+                        to: celebrationField.height + 40
+                        duration: foil.fallDuration
+                        easing.type: Easing.InQuad
+                    }
+
+                    XAnimator {
+                        id: foilDriftAnim
+                        target: foil
+                        running: false
+                        from: foil.baseX
+                        to: foil.baseX + foil.driftTo
+                        duration: foil.fallDuration
+                        easing.type: Easing.InOutSine
+                    }
+
+                    RotationAnimator {
+                        id: foilSpin
+                        target: foil
+                        running: false
+                        from: foil.baseRotation
+                        to: foil.baseRotation + (index % 2 === 0 ? 420 : -420)
+                        duration: foil.fallDuration
+                        easing.type: Easing.Linear
+                    }
+                }
             }
         }
     }
 
     // ─────────────────────────────────────────────────────────────
-    // 渐变文字
+    // 渐变文字（姓名）
     // ─────────────────────────────────────────────────────────────
     component GradientName: Canvas {
         id: gradientName
@@ -537,7 +1041,8 @@ Item {
         property string text: ""
         property int fontPixelSize: 40
         property color startColor: Theme.primary
-        property color endColor: Theme.primaryEnd
+        property color endColor: Theme.gold
+        property bool shadowed: false
 
         onTextChanged: requestPaint()
         onWidthChanged: requestPaint()
@@ -545,6 +1050,7 @@ Item {
         onFontPixelSizeChanged: requestPaint()
         onStartColorChanged: requestPaint()
         onEndColorChanged: requestPaint()
+        onShadowedChanged: requestPaint()
         Component.onCompleted: requestPaint()
 
         onPaint: {
@@ -552,16 +1058,25 @@ Item {
                 return
 
             var ctx = getContext("2d")
+            ctx.setTransform(1, 0, 0, 1, 0, 0)
             ctx.clearRect(0, 0, width, height)
 
             var size = fontPixelSize
-            // 测量与绘制必须使用同一字体：原来先用 sans-serif 量宽、再用 Theme.fontFamily 绘制，
-            // 长名字会按偏窄的度量判定“放得下”，实际绘制时溢出卡片
-            ctx.font = "bold " + size + "px '" + Theme.fontFamily + "'"
+            // 测量与绘制必须使用同一字体，避免长名字按偏窄的度量判定“放得下”后溢出卡片
+            ctx.font = "bold " + size + "px '" + Theme.fontFamily + "', 'Noto Sans CJK SC', 'WenQuanYi Micro Hei', sans-serif"
 
             while (ctx.measureText(text).width > width - 12 && size > 12) {
                 size -= 2
-                ctx.font = "bold " + size + "px '" + Theme.fontFamily + "'"
+                ctx.font = "bold " + size + "px '" + Theme.fontFamily + "', 'Noto Sans CJK SC', 'WenQuanYi Micro Hei', sans-serif"
+            }
+
+            ctx.textAlign = "center"
+            ctx.textBaseline = "middle"
+
+            // 暖色浅影，让鎏金姓名在宣纸上有浮雕感
+            if (shadowed) {
+                ctx.fillStyle = "rgba(92,64,24,0.20)"
+                ctx.fillText(text, width / 2 + 1.5, height / 2 + 3)
             }
 
             var gradient = ctx.createLinearGradient(0, 0, width, 0)
@@ -569,14 +1084,12 @@ Item {
             gradient.addColorStop(1, String(endColor))
 
             ctx.fillStyle = gradient
-            ctx.textAlign = "center"
-            ctx.textBaseline = "middle"
             ctx.fillText(text, width / 2, height / 2 + 1)
         }
     }
 
     // ─────────────────────────────────────────────────────────────
-    // 贺卡按钮
+    // 贺卡按钮：主按钮朱砂→暖金，次按钮暖白描金
     // ─────────────────────────────────────────────────────────────
     component CardButton: Item {
         id: button
@@ -585,15 +1098,15 @@ Item {
         property bool primary: true
         signal clicked()
 
-        implicitWidth: 140
-        implicitHeight: 44
-        width: 140
-        height: 44
+        implicitWidth: 150
+        implicitHeight: 46
+        width: 150
+        height: 46
         enabled: true
         opacity: enabled ? 1.0 : 0.45
         scale: mouse.pressed && enabled
                ? 0.96
-               : (mouse.containsMouse && enabled ? 1.02 : 1.0)
+               : (mouse.containsMouse && enabled ? 1.015 : 1.0)
 
         Behavior on opacity {
             NumberAnimation {
@@ -602,7 +1115,7 @@ Item {
             }
         }
 
-        // 按压/悬停缩放（0.96 / 1.02 ↔ 1.0）：跨度 <6%，交给渲染线程
+        // 按压/悬停缩放（0.96 / 1.015 ↔ 1.0）：跨度很小，交给渲染线程
         Behavior on scale {
             ScaleAnimator {
                 duration: Theme.durationFast
@@ -610,35 +1123,17 @@ Item {
             }
         }
 
+        // 主按钮外圈金晕
         Rectangle {
+            visible: button.primary
             anchors.fill: parent
-            radius: height / 2
-            gradient: Gradient {
-                orientation: Gradient.Horizontal
-                GradientStop {
-                    position: 0.0
-                    color: button.primary ? Theme.primary : Theme.surface
-                }
-                GradientStop {
-                    position: 1.0
-                    color: button.primary ? Theme.primaryEnd : Theme.surface
-                }
-            }
+            anchors.margins: -3
+            radius: height / 2 + 3
+            color: Theme.transparent
             border.width: 1
-            border.color: button.primary
-                          ? Theme.withAlpha(Theme.white, 0.18)
-                          : Theme.border
-        }
+            border.color: Theme.withAlpha(Theme.goldBright, 0.42)
+            opacity: mouse.containsMouse && button.enabled ? 1.0 : 0.32
 
-        Rectangle {
-            anchors.fill: parent
-            radius: height / 2
-            color: button.primary ? Theme.white : Theme.primarySoft
-            opacity: mouse.containsMouse && button.enabled
-                     ? (button.primary ? 0.10 : 0.45)
-                     : 0.0
-
-            // 悬停高光：底色固定、只有 opacity 在动，可交给渲染线程
             Behavior on opacity {
                 OpacityAnimator {
                     duration: Theme.durationFast
@@ -647,14 +1142,108 @@ Item {
             }
         }
 
-        Text {
+        // 主按钮本体：朱砂 → 暖金（Theme.accentGradient）
+        Rectangle {
+            visible: button.primary
+            anchors.fill: parent
+            radius: height / 2
+            gradient: Theme.accentGradient
+            border.width: 1
+            border.color: Theme.withAlpha(Theme.goldBright, 0.68)
+        }
+
+        // 次按钮本体：暖白纸面 + 金线
+        Rectangle {
+            visible: !button.primary
+            anchors.fill: parent
+            radius: height / 2
+            gradient: Gradient {
+                orientation: Gradient.Vertical
+                GradientStop { position: 0.0; color: "#FFFEFA" }
+                GradientStop { position: 1.0; color: "#F7EFDE" }
+            }
+            border.width: 1
+            border.color: Theme.withAlpha(Theme.gold, 0.52)
+        }
+
+        // 顶部高光
+        Rectangle {
+            visible: button.primary
+            anchors.fill: parent
+            radius: height / 2
+            gradient: Gradient {
+                orientation: Gradient.Vertical
+                GradientStop { position: 0.0; color: Qt.rgba(1, 1, 1, 0.24) }
+                GradientStop { position: 0.48; color: Qt.rgba(1, 1, 1, 0.02) }
+                GradientStop { position: 1.0; color: Qt.rgba(0, 0, 0, 0.10) }
+            }
+        }
+
+        // 悬停高光
+        Rectangle {
+            anchors.fill: parent
+            radius: height / 2
+            color: button.primary ? Theme.white : Theme.goldSoft
+            opacity: mouse.containsMouse && button.enabled
+                     ? (button.primary ? 0.12 : 0.55)
+                     : 0.0
+
+            // 悬停高光：底色固定，只有 opacity 在动，可交给渲染线程
+            Behavior on opacity {
+                OpacityAnimator {
+                    duration: Theme.durationFast
+                    easing.type: Easing.OutCubic
+                }
+            }
+        }
+
+        // 按压缩暗
+        Rectangle {
+            anchors.fill: parent
+            radius: height / 2
+            color: Theme.black
+            opacity: mouse.pressed && button.enabled ? 0.07 : 0.0
+
+            Behavior on opacity {
+                OpacityAnimator {
+                    duration: Theme.durationFast
+                    easing.type: Easing.OutCubic
+                }
+            }
+        }
+
+        Item {
+            id: labelRow
+
             anchors.centerIn: parent
-            text: button.text
-            color: button.primary ? Theme.white : Theme.primary
-            font.family: Theme.fontFamily
-            font.pixelSize: Theme.fontBody
-            font.weight: Font.DemiBold
-            font.letterSpacing: 1
+            width: buttonLabel.implicitWidth + 16
+            height: buttonLabel.implicitHeight
+
+            Rectangle {
+                id: labelDiamond
+
+                width: 6
+                height: 6
+                radius: 1
+                rotation: 45
+                anchors.left: parent.left
+                anchors.verticalCenter: parent.verticalCenter
+                color: button.primary ? Theme.goldBright : Theme.gold
+            }
+
+            Text {
+                id: buttonLabel
+
+                anchors.left: labelDiamond.right
+                anchors.leftMargin: 10
+                anchors.verticalCenter: parent.verticalCenter
+                text: button.text
+                color: button.primary ? Theme.onHero : Theme.textPrimary
+                font.family: Theme.fontFamily
+                font.pixelSize: 14
+                font.weight: Theme.weightDemiBold
+                font.letterSpacing: 1.6
+            }
         }
 
         MouseArea {
@@ -666,44 +1255,6 @@ Item {
                 if (button.enabled)
                     button.clicked()
             }
-        }
-    }
-
-    Connections {
-        target: backendBridge.aiManager
-
-        function onAwardSpeechReady(text) {
-            if (!resultCard.opened)
-                return
-            resultCard.speechBusy = false
-            resultCard.speech = String(text)
-        }
-
-        function onAwardSpeechFailed(message) {
-            if (!resultCard.opened)
-                return
-            resultCard.speechBusy = false
-            resultCard.speechError = String(message)
-        }
-
-        function onTextAiKeyMissing() {
-            if (!resultCard.opened || !resultCard.speechBusy)
-                return
-            resultCard.speechBusy = false
-            aiKeyDialog.open()
-        }
-    }
-
-    AiKeyDialog {
-        id: aiKeyDialog
-        z: 20
-        navigateToSettings: false
-
-        onConfigureRequested: {
-            // 先关闭贺卡解除抽奖锁，再跳转到设置页，否则遮罩会挡住设置界面
-            resultCard.close()
-            if (Window.window && typeof Window.window.navigate === "function")
-                Window.window.navigate(6)
         }
     }
 }

@@ -4,8 +4,8 @@ import QtQuick.Controls
 import ".."
 
 /*!
-    全局滚动条样式（悬浮细条）。
-    - 视觉宽度 4px、圆角、浅灰半透明；
+    全局滚动条样式（悬浮细条 · 墨玉金签版）。
+    - 视觉宽度 4px、圆角、鎏金半透明；
     - 鼠标悬停 / 拖动时加深并保持可见；
     - 停止滚动后自动淡出，不遮挡内容。
 
@@ -15,27 +15,27 @@ import ".."
 ScrollBar {
     id: control
 
-    // ScrollBar 自带 final 的 vertical，重名会让整个组件加载失败，这里换独立名字
-    readonly property bool isVertical: orientation === Qt.Vertical
-
-    implicitWidth: isVertical ? 4 : 40
-    implicitHeight: isVertical ? 40 : 4
+    // 注意：Qt 6.8 的 ScrollBar 已自带 FINAL 只读属性 vertical，
+    // 不能再声明同名属性，否则会报 “Cannot override FINAL property”。
+    // 这里直接使用内置的 vertical（orientation === Qt.Vertical 时为 true）。
+    implicitWidth: vertical ? 4 : 40
+    implicitHeight: vertical ? 40 : 4
     padding: 0
     policy: ScrollBar.AsNeeded
     minimumSize: 0.06
 
     contentItem: Rectangle {
-        implicitWidth: control.isVertical ? 4 : 40
-        implicitHeight: control.isVertical ? 40 : 4
+        implicitWidth: control.vertical ? 4 : 40
+        implicitHeight: control.vertical ? 40 : 4
         radius: Math.min(width, height) / 2
-        color: Theme.withAlpha(Theme.textTertiary,
-                              control.pressed ? 0.85 : (control.hovered ? 0.65 : 0.45))
+        color: Theme.withAlpha(Theme.gold,
+                              control.pressed ? 0.95 : (control.hovered ? 0.80 : 0.52))
         opacity: control.pressed || control.hovered || control.active ? 1.0 : 0.0
         visible: control.size < 1.0
 
         Behavior on opacity {
             NumberAnimation {
-                duration: 220
+                duration: 200
                 easing.type: Easing.OutCubic
             }
         }

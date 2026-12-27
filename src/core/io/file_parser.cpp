@@ -17,7 +17,8 @@
 namespace xieqian::core {
 namespace {
 
-constexpr double kDefaultWeight = 1.0;
+// 权重缺失 / 无法解析 / 非正数时的回落值：1.0 → 千分位整数 1000。
+constexpr Weight kDefaultWeight = kWeightScale;
 // 温和上限：真实名单文件远小于此；误选视频/安装包时在读入内存之前就拒绝，避免一次性读爆。
 constexpr std::size_t kMaxFileBytes = 32u * 1024u * 1024u;
 // 解析人数上限：继续挡住“超大文本被拆成海量姓名”的最坏情况。
@@ -117,7 +118,10 @@ bool isBlankText(const std::string &text)
     });
 }
 
-double parseWeight(const std::string &value)
+// CSV 权重列按十进制解析（如 2.5 → 2500），有效正数按千分位四舍五入后夹到
+// [kMinWeightMilli, kMaxWeightMilli]；缺失 / 无法解析 / 非正数（含溢出成 Inf 的字面量）
+// 一律回落 1000。输出是整数，后续抽奖不再接触浮点权重。
+Weight parseWeight(const std::string &value)
 {
     if (value.empty()) {
         return kDefaultWeight;
@@ -128,7 +132,21 @@ double parseWeight(const std::string &value)
     if (end == value.c_str() || *end != '\0' || !std::isfinite(parsed) || parsed <= 0.0) {
         return kDefaultWeight;
     }
-    return parsed;
+
+    // 先按有效正数的边界夹紧再四舍五入：极大值（如 1e9）直接落到上限，
+    // 避免 parsed * kWeightScale 溢出后再交给 std::llround 产生实现定义行为。
+    constexpr double kMinWeight = static_cast<double>(kMinWeightMilli) / static_cast<double>(kWeightScale);
+    constexpr double kMaxWeight = static_cast<double>(kMaxWeightMilli) / static_cast<double>(kWeightScale);
+    if (parsed <= kMinWeight) {
+        return kMinWeightMilli;
+    }
+    if (parsed >= kMaxWeight) {
+        return kMaxWeightMilli;
+    }
+
+    const double scaled = parsed * static_cast<double>(kWeightScale);
+    const auto rounded = static_cast<Weight>(std::llround(scaled));
+    return std::clamp<Weight>(rounded, kMinWeightMilli, kMaxWeightMilli);
 }
 
 bool isHeaderLine(const std::string &line)

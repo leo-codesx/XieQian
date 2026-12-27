@@ -8,15 +8,22 @@ import "../components/ExpressionParser.js" as Parser
 
 /*!
     教学工具页。
-    - 高级计算器：递归下降解析表达式，支持括号、乘方、三角与对数
-    - 函数图像：直角坐标 / 参数方程 / 隐式方程，Canvas 网格 + 生长动画
+    - 高级计算器：递归下降解析表达式，支持括号、乘方、三角与对数，
+      精确分数与近似小数分行展示，深墨青玉显示屏
+    - 函数图像：直角坐标 / 参数方程 / 隐式方程，固定视图 + 自动适配，
+      Canvas 网格 + 生长动画（不拖拽、不缩放、无重置视图）
+    - 倒计时：希沃白板式宽幅深墨舞台，见 CountdownTab
 */
 Item {
     id: page
 
     anchors.fill: parent
 
-    readonly property bool reducedMotion: !backendBridge.motionEnabled
+    readonly property bool reducedMotion: {
+        if (typeof backendBridge !== "undefined" && backendBridge)
+            return !backendBridge.motionEnabled
+        return false
+    }
     readonly property int modeCalculator: 0
     readonly property int modePlotter: 1
 
@@ -30,28 +37,32 @@ Item {
     property string calcApprox: ""
     property bool calcEvaluated: false
     property string calcError: ""
+    readonly property string calcHeadline: calcError.length > 0
+                                           ? calcError
+                                           : (calcExact.length > 0 ? calcExact : calcResult)
+    readonly property string calcExpressionHint: "支持括号、乘方、sin/cos、log/ln"
 
     readonly property var calcKeys: [
-        { "label": "AC", "action": "clear", "accent": true },
+        { "label": "AC", "action": "clear", "kind": "clear" },
         { "label": "(", "action": "insert:(" },
         { "label": ")", "action": "insert:)" },
-        { "label": "÷", "action": "insert:/", "accent": true },
+        { "label": "÷", "action": "insert:/", "kind": "op" },
         { "label": "7", "action": "insert:7" },
         { "label": "8", "action": "insert:8" },
         { "label": "9", "action": "insert:9" },
-        { "label": "×", "action": "insert:*", "accent": true },
+        { "label": "×", "action": "insert:*", "kind": "op" },
         { "label": "4", "action": "insert:4" },
         { "label": "5", "action": "insert:5" },
         { "label": "6", "action": "insert:6" },
-        { "label": "−", "action": "insert:-", "accent": true },
+        { "label": "−", "action": "insert:-", "kind": "op" },
         { "label": "1", "action": "insert:1" },
         { "label": "2", "action": "insert:2" },
         { "label": "3", "action": "insert:3" },
-        { "label": "+", "action": "insert:+", "accent": true },
+        { "label": "+", "action": "insert:+", "kind": "op" },
         { "label": "0", "action": "insert:0" },
         { "label": ".", "action": "insert:." },
-        { "label": "⌫", "action": "back" },
-        { "label": "=", "action": "equals", "accent": true }
+        { "label": "⌫", "action": "back", "kind": "back" },
+        { "label": "=", "action": "equals", "kind": "equals" }
     ]
 
     readonly property var calcFunctions: [
@@ -88,21 +99,12 @@ Item {
     // 参数方程的参数 t 扫过几整圈：螺旋线、蝴蝶曲线需要多圈才能画完
     property int plotTurns: 1
     property var plotPaths: []
+    // 固定视图：每次绘制自动适配到曲线范围，画布只读，不支持拖拽 / 缩放 / 重置
     property var plotBounds: ({ "xmin": -1.0, "xmax": 1.0, "ymin": -1.0, "ymax": 1.0,
                                 "uniform": true })
-    // 当前视图范围（缩放/平移后改这里），plotBounds 保留作复位基准
-    property var viewBounds: ({ "xmin": -1.0, "xmax": 1.0, "ymin": -1.0, "ymax": 1.0,
-                                "uniform": true })
-    // 当前绘制的表达式，用于缩放后按视域重采样
-    property var currentPlotSpec: null
     property real plotProgress: 0.0
     property bool hasPlot: false
     property string plotError: ""
-    property bool aiBusy: false
-    property string aiStatus: ""
-    property string aiPrompt: ""
-    // 记录本次 AI 生成的起始时间：连点「取消生成」不会把刚发起的请求立刻中断
-    property double aiStartedAt: 0
     // 绘制是同步计算，连点时用 callLater 合并成一次，避免同一帧内重复采样
     property bool drawQueued: false
 
@@ -255,7 +257,6 @@ Item {
         }
 
         plotBounds = bounds
-        viewBounds = clampView(bounds)
         plotPaths = paths
         hasPlot = true
         plotProgress = reducedMotion ? 1.0 : 0.0
@@ -272,93 +273,14 @@ Item {
         return [minimum - pad, maximum + pad]
     }
 
-    // 视域跨度限制在 1e-6 ~ 1e6，避免缩放到浮点失效或一次跨出可用范围
-    function clampView(bounds) {
-        var centerX = (bounds.xmin + bounds.xmax) / 2
-        var centerY = (bounds.ymin + bounds.ymax) / 2
-        var spanX = Math.min(1e6, Math.max(1e-6, bounds.xmax - bounds.xmin))
-        var spanY = Math.min(1e6, Math.max(1e-6, bounds.ymax - bounds.ymin))
-        return { "xmin": centerX - spanX / 2, "xmax": centerX + spanX / 2,
-                 "ymin": centerY - spanY / 2, "ymax": centerY + spanY / 2,
-                 "uniform": bounds.uniform === true }
-    }
-
-    // 以画布归一化坐标 (ax, ay) 为不动点缩放
-    function zoomView(factor, ax, ay) {
-        if (!hasPlot || !isFinite(factor) || factor <= 0)
-            return
-
-        var b = viewBounds
-        var spanX = b.xmax - b.xmin
-        var spanY = b.ymax - b.ymin
-        if (!isFinite(spanX) || !isFinite(spanY) || spanX <= 0 || spanY <= 0)
-            return
-
-        var nextSpanX = spanX / factor
-        var nextSpanY = spanY / factor
-        var anchorX = b.xmin + ax * spanX
-        var anchorY = b.ymax - ay * spanY
-
-        viewBounds = clampView({ "xmin": anchorX - ax * nextSpanX,
-                                 "xmax": anchorX + (1 - ax) * nextSpanX,
-                                 "ymin": anchorY - (1 - ay) * nextSpanY,
-                                 "ymax": anchorY + ay * nextSpanY,
-                                 "uniform": b.uniform === true })
-    }
-
-    function panView(dxPixels, dyPixels, canvasWidth, canvasHeight) {
-        if (!hasPlot || canvasWidth <= 0 || canvasHeight <= 0)
-            return
-
-        var b = viewBounds
-        var spanX = b.xmax - b.xmin
-        var spanY = b.ymax - b.ymin
-        var shiftX = -dxPixels / canvasWidth * spanX
-        var shiftY = dyPixels / canvasHeight * spanY
-
-        viewBounds = clampView({ "xmin": b.xmin + shiftX, "xmax": b.xmax + shiftX,
-                                 "ymin": b.ymin + shiftY, "ymax": b.ymax + shiftY,
-                                 "uniform": b.uniform === true })
-    }
-
-    function finishGrowth() {
-        growthAnimation.stop()
-        plotProgress = 1.0
-    }
-
-    // 缩放/平移后按当前视域重新采样显式函数，避免放大后锯齿
-    function resampleForView() {
-        if (!hasPlot || !currentPlotSpec)
-            return
-        if (currentPlotSpec.kind !== "explicit")
-            return
-
-        var compiled = Parser.compile(currentPlotSpec.expr)
-        if (!compiled.ok)
-            return
-
-        var b = viewBounds
-        var span = b.xmax - b.xmin
-        if (!isFinite(span) || span <= 0)
-            return
-
-        var samples = Math.max(200, Math.min(4000, Math.round(600 * 20 / span)))
-        var stepLike = /(floor|ceil|round|sign)\s*\(/i.test(String(currentPlotSpec.expr))
-        var result = sampleExplicit(compiled, b.xmin, b.xmax, samples,
-                                    stepLike ? 0.75 : (b.ymax - b.ymin) * 0.5)
-        if (result) {
-            plotPaths = result.paths
-            plotCanvas.requestPaint()
-        }
-    }
-
-    function resetView() {
-        if (!hasPlot)
-            return
-
-        viewBounds = clampView(plotBounds)
-        resampleForView()
-        plotCanvas.requestPaint()
+    // 固定视图图例：常规范围保留一位小数，极大 / 极小值压成两三位有效数字
+    function formatBound(value) {
+        if (!isFinite(value))
+            return "0"
+        var magnitude = Math.abs(value)
+        if (magnitude >= 1000 || (magnitude > 0 && magnitude < 0.01))
+            return String(Number(value.toPrecision(2)))
+        return value.toFixed(1)
     }
 
     // 统一采样：返回分段点集与 y 范围；jumpLimit<=0 时按数据范围自动取阈值
@@ -442,7 +364,6 @@ Item {
             return
         }
 
-        currentPlotSpec = spec
         var vertical = padBounds(result.minY, result.maxY)
         storePaths(result.paths, { "xmin": -10.0, "xmax": 10.0,
                                    "ymin": vertical[0], "ymax": vertical[1],
@@ -524,7 +445,6 @@ Item {
             return
         }
 
-        currentPlotSpec = spec
         var horizontal = padBounds(minX, maxX)
         var vertical = padBounds(minY, maxY)
         storePaths(paths, { "xmin": horizontal[0], "xmax": horizontal[1],
@@ -660,6 +580,7 @@ Item {
 
     function drawPlot() {
         drawQueued = false
+        growthAnimation.stop()
         plotError = ""
         hasPlot = false
         plotPaths = []
@@ -687,59 +608,27 @@ Item {
         drawPlot()
     }
 
-    function generateByAI() {
-        if (aiBusy)
-            return
-
-        if (!backendBridge.hasAIConfig()) {
-            keyDialog.open()
-            return
-        }
-
-        var prompt = String(aiPrompt).trim()
-        if (prompt.length === 0) {
-            plotError = "先描述一下想画的图形，例如「画个爱心」"
-            return
-        }
-
-        aiBusy = true
-        aiStartedAt = Date.now()
-        aiStatus = "AI 正在推导表达式..."
+    // 清空画布：停止生长动画并把固定视图恢复到默认范围，避免残留图例
+    function clearPlot() {
+        plotText = ""
+        plotDetectedKind = ""
+        hasPlot = false
+        plotPaths = []
+        plotProgress = 0.0
         plotError = ""
-        backendBridge.aiManager.generateFunction(prompt)
+        plotBounds = { "xmin": -1.0, "xmax": 1.0, "ymin": -1.0, "ymax": 1.0,
+                       "uniform": true }
+        growthAnimation.stop()
+        plotField.text = ""
+        plotCanvas.requestPaint()
     }
 
     // 启动时工具页不可见，推迟到首次切到函数图像再计算，避免启动阶段白算坐标
     onModeChanged: {
-        if (mode === modePlotter && !hasPlot && plotProgress <= 0)
+        // 清空后或表达式报错后切回本页不再自动重算：避免凭空弹出「先输入表达式」错误
+        if (mode === modePlotter && !hasPlot && plotProgress <= 0
+                && String(plotText).trim().length > 0 && plotError.length === 0)
             Qt.callLater(drawPlot)
-    }
-
-    Connections {
-        target: backendBridge.aiManager
-
-        function onFunctionGenerated(expression) {
-            page.aiBusy = false
-            page.aiStatus = "已生成：" + expression
-            page.plotText = expression
-            plotField.text = expression
-            page.drawPlot()
-        }
-
-        function onFunctionFailed(message) {
-            page.aiBusy = false
-            page.aiStatus = ""
-            page.plotError = String(message)
-        }
-
-        function onTextAiKeyMissing() {
-            // 只处理本页发起的请求，避免其它页面的 AI 操作顺带弹窗
-            if (!page.aiBusy)
-                return
-            page.aiBusy = false
-            page.aiStatus = ""
-            keyDialog.open()
-        }
     }
 
     // 保留 NumberAnimation 而非 Animator：plotProgress 的中间值要被画布 onPaint
@@ -754,33 +643,27 @@ Item {
         easing.type: Easing.InOutSine
     }
 
-    // 缩放/平移结束后再按视域重采样，避免拖拽过程中每帧重算
-    Timer {
-        id: resampleTimer
-        interval: 180
-        onTriggered: page.resampleForView()
-    }
-
     Item {
         id: pageContent
         anchors.fill: parent
         anchors.margins: Theme.pagePadding
 
         // ─────────────────────────────────────────────────────────
-        // 标题
+        // 标题与模式切换
         // ─────────────────────────────────────────────────────────
         Item {
             id: header
+
             anchors.top: parent.top
             anchors.left: parent.left
             anchors.right: parent.right
-            height: 76
+            height: 80
 
             PageHeader {
                 anchors.left: parent.left
                 anchors.right: parent.right
                 anchors.bottom: parent.bottom
-                anchors.bottomMargin: 12
+                anchors.bottomMargin: 10
                 horizontalPadding: 0
                 topPadding: 0
                 bottomPadding: 0
@@ -791,7 +674,7 @@ Item {
             ToolSegment {
                 anchors.right: parent.right
                 anchors.verticalCenter: parent.verticalCenter
-                width: 300
+                width: 304
                 height: 44
                 currentIndex: page.mode
                 labels: ["计算器", "函数图像", "倒计时"]
@@ -823,129 +706,306 @@ Item {
                     anchors.fill: parent
                     clip: true
                     contentWidth: width
-                    contentHeight: calcSheet.height + 32
+                    contentHeight: calcSheet.height + 20
                     boundsBehavior: Flickable.StopAtBounds
 
                     ScrollBar.vertical: AppScrollBar {
                         policy: ScrollBar.AsNeeded
                     }
 
-                    // 计算器整体放在一张独立白色圆角卡片上，与浅灰页面背景分层
-                    GroupedList {
+                    // 暖白纸卡 + 金边；内部显示屏为深墨青玉质感
+                    Rectangle {
                         id: calcSheet
 
-                        width: Math.min(460, calcFlick.width - 16)
+                        width: Math.min(480, calcFlick.width - 16)
                         x: (calcFlick.width - width) / 2
-                        y: 16
-                        padding: 20
-                        spacing: 12
+                        y: 8
+                        height: calcColumn.implicitHeight + 36
+                        radius: 22
+                        gradient: Theme.paperGradient
+                        border.width: 1
+                        border.color: Theme.withAlpha(Theme.gold, 0.5)
 
-                        // 显示屏
-                        Rectangle {
-                            width: parent.width
-                            height: 120
-                            radius: Theme.radiusCard
-                            color: Theme.surface
-                            border.width: 1
-                            border.color: Theme.separator
+                        Column {
+                            id: calcColumn
 
-                            Column {
-                                anchors.fill: parent
-                                anchors.margins: 18
-                                spacing: 6
+                            x: 18
+                            y: 18
+                            width: parent.width - 36
+                            spacing: 10
 
-                                Item {
-                                    width: parent.width
-                                    height: 22
+                            // 卡片抬头
+                            Item {
+                                width: parent.width
+                                height: 18
 
-                                    Text {
-                                        anchors.fill: parent
-                                        text: page.calcExpression.length > 0
-                                              ? page.calcExpression : "支持括号、乘方、sin/cos、log/ln"
-                                        horizontalAlignment: Text.AlignRight
-                                        verticalAlignment: Text.AlignVCenter
-                                        color: Theme.textTertiary
-                                        font.family: Theme.fontFamily
-                                        font.pixelSize: Theme.fontCaption
-                                        elide: Text.ElideLeft
+                                Rectangle {
+                                    anchors.left: parent.left
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    width: 3
+                                    height: 13
+                                    radius: 1.5
+                                    color: Theme.gold
+                                }
+
+                                Text {
+                                    anchors.left: parent.left
+                                    anchors.leftMargin: 10
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    text: "标准计算器"
+                                    color: Theme.textPrimary
+                                    font.family: Theme.fontFamily
+                                    font.pixelSize: 14
+                                    font.weight: Font.DemiBold
+                                    font.letterSpacing: 0.4
+                                }
+
+                                Text {
+                                    anchors.right: parent.right
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    text: "精确分数 · 近似 6 位"
+                                    color: Theme.textTertiary
+                                    font.family: Theme.fontFamily
+                                    font.pixelSize: 11
+                                }
+                            }
+
+                            // ───── 深墨青玉显示屏 ─────
+                            Item {
+                                id: calcDisplay
+
+                                width: parent.width
+                                height: 120
+
+                                Canvas {
+                                    id: calcDisplayCanvas
+
+                                    anchors.fill: parent
+                                    enabled: false
+                                    onWidthChanged: requestPaint()
+                                    onHeightChanged: requestPaint()
+                                    Component.onCompleted: requestPaint()
+
+                                    onPaint: {
+                                        var ctx = getContext("2d")
+                                        ctx.clearRect(0, 0, width, height)
+                                        if (width <= 0 || height <= 0)
+                                            return
+
+                                        function roundRect(x, y, w, h, r) {
+                                            ctx.beginPath()
+                                            ctx.moveTo(x + r, y)
+                                            ctx.lineTo(x + w - r, y)
+                                            ctx.quadraticCurveTo(x + w, y, x + w, y + r)
+                                            ctx.lineTo(x + w, y + h - r)
+                                            ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h)
+                                            ctx.lineTo(x + r, y + h)
+                                            ctx.quadraticCurveTo(x, y + h, x, y + h - r)
+                                            ctx.lineTo(x, y + r)
+                                            ctx.quadraticCurveTo(x, y, x + r, y)
+                                            ctx.closePath()
+                                        }
+
+                                        var corner = 18
+                                        roundRect(0.5, 0.5, width - 1, height - 1, corner)
+                                        var background = ctx.createLinearGradient(0, 0, 0, height)
+                                        background.addColorStop(0.0, "#0F2E2A")
+                                        background.addColorStop(0.55, "#0B211F")
+                                        background.addColorStop(1.0, "#091B19")
+                                        ctx.fillStyle = background
+                                        ctx.fill()
+
+                                        ctx.save()
+                                        roundRect(0.5, 0.5, width - 1, height - 1, corner)
+                                        ctx.clip()
+
+                                        // 左上青玉微光
+                                        var jade = ctx.createRadialGradient(width * 0.1, height * 0.05, 0,
+                                                                            width * 0.1, height * 0.05,
+                                                                            width * 0.74)
+                                        jade.addColorStop(0.0, "rgba(47,145,124,0.44)")
+                                        jade.addColorStop(0.45, "rgba(30,110,99,0.16)")
+                                        jade.addColorStop(1.0, "rgba(30,110,99,0)")
+                                        ctx.fillStyle = jade
+                                        ctx.fillRect(0, 0, width, height)
+
+                                        // 右上鎏金微光
+                                        var goldGlow = ctx.createRadialGradient(width * 0.94, height * 0.02, 0,
+                                                                                width * 0.94, height * 0.02,
+                                                                                width * 0.52)
+                                        goldGlow.addColorStop(0.0, "rgba(231,189,121,0.28)")
+                                        goldGlow.addColorStop(0.5, "rgba(192,143,75,0.08)")
+                                        goldGlow.addColorStop(1.0, "rgba(192,143,75,0)")
+                                        ctx.fillStyle = goldGlow
+                                        ctx.fillRect(0, 0, width, height)
+
+                                        // 右侧同心金线：签筒口沿的意象
+                                        ctx.save()
+                                        ctx.translate(width - 24, 8)
+                                        for (var ring = 0; ring < 3; ++ring) {
+                                            ctx.beginPath()
+                                            ctx.arc(0, 0, 44 + ring * 17, 0, Math.PI * 2)
+                                            ctx.lineWidth = 1
+                                            ctx.strokeStyle = ring === 0 ? "rgba(231,189,121,0.18)"
+                                                                         : "rgba(231,189,121,0.07)"
+                                            ctx.stroke()
+                                        }
+                                        ctx.restore()
+
+                                        ctx.restore()
+
+                                        // 鎏金描边
+                                        roundRect(0.5, 0.5, width - 1, height - 1, corner)
+                                        var rim = ctx.createLinearGradient(0, 0, width, height)
+                                        rim.addColorStop(0.0, "rgba(231,189,121,0.64)")
+                                        rim.addColorStop(0.45, "rgba(192,143,75,0.26)")
+                                        rim.addColorStop(1.0, "rgba(231,189,121,0.52)")
+                                        ctx.strokeStyle = rim
+                                        ctx.lineWidth = 1
+                                        ctx.stroke()
                                     }
                                 }
 
+                                // 显示内容：表达式 / 主行（分数或结果） / 近似小数
                                 Item {
-                                    width: parent.width
-                                    height: parent.height - 28
+                                    anchors.fill: parent
+                                    anchors.margins: 14
+
+                                    Item {
+                                        id: calcDisplayTop
+
+                                        anchors.left: parent.left
+                                        anchors.right: parent.right
+                                        anchors.top: parent.top
+                                        height: 18
+
+                                        Item {
+                                            anchors.left: parent.left
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            width: radRow.implicitWidth
+                                            height: 14
+
+                                            Row {
+                                                id: radRow
+                                                anchors.verticalCenter: parent.verticalCenter
+                                                spacing: 6
+
+                                                Item {
+                                                    width: 6
+                                                    height: 14
+
+                                                    Rectangle {
+                                                        anchors.centerIn: parent
+                                                        width: 6
+                                                        height: 6
+                                                        radius: 3
+                                                        color: Theme.goldBright
+                                                    }
+                                                }
+
+                                                Text {
+                                                    text: "RAD"
+                                                    color: Theme.onHeroFaint
+                                                    font.family: Theme.fontFamily
+                                                    font.pixelSize: 10
+                                                    font.letterSpacing: 1.6
+                                                }
+                                            }
+                                        }
+
+                                        Text {
+                                            anchors.right: parent.right
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            width: parent.width - 58
+                                            horizontalAlignment: Text.AlignRight
+                                            verticalAlignment: Text.AlignVCenter
+                                            text: page.calcExpression.length > 0
+                                                  ? page.calcExpression
+                                                  : page.calcExpressionHint
+                                            color: page.calcExpression.length > 0
+                                                   ? Theme.onHeroMuted : Theme.onHeroFaint
+                                            font.family: Theme.fontFamily
+                                            font.pixelSize: Theme.fontCaption
+                                            elide: Text.ElideLeft
+                                        }
+                                    }
 
                                     Text {
                                         id: calcMainText
 
-                                        width: parent.width
-                                        anchors.verticalCenter: parent.verticalCenter
-                                        text: page.calcError.length > 0
-                                              ? page.calcError
-                                              : (page.calcExact.length > 0
-                                                 ? page.calcExact : page.calcResult)
+                                        anchors.left: parent.left
+                                        anchors.right: parent.right
+                                        anchors.top: calcDisplayTop.bottom
+                                        anchors.topMargin: 4
+                                        height: 46
+                                        text: page.calcHeadline
                                         horizontalAlignment: Text.AlignRight
-                                        color: page.calcError.length > 0
-                                               ? Theme.danger : Theme.textPrimary
+                                        verticalAlignment: Text.AlignVCenter
+                                        color: page.calcError.length > 0 ? "#F3A58F" : Theme.onHero
                                         font.family: Theme.fontFamily
-                                        font.pixelSize: page.calcResult.length > 12 ? 24 : 34
+                                        font.pixelSize: page.calcError.length > 0
+                                                        ? (page.calcHeadline.length > 18 ? 17 : 20)
+                                                        : (page.calcHeadline.length > 12 ? 22 : 34)
                                         font.weight: Font.Bold
-                                        elide: Text.ElideLeft
+                                        wrapMode: page.calcError.length > 0 ? Text.Wrap : Text.NoWrap
+                                        maximumLineCount: page.calcError.length > 0 ? 2 : 1
+                                        elide: page.calcError.length > 0 ? Text.ElideRight : Text.ElideLeft
+                                        lineHeight: 1.15
                                     }
 
                                     Text {
-                                        width: parent.width
+                                        anchors.left: parent.left
+                                        anchors.right: parent.right
                                         anchors.top: calcMainText.bottom
-                                        anchors.topMargin: 2
                                         visible: page.calcError.length === 0
                                                  && page.calcApprox.length > 0
                                         text: page.calcApprox
                                         horizontalAlignment: Text.AlignRight
-                                        color: Theme.textSecondary
+                                        color: Theme.onHeroMuted
                                         font.family: Theme.fontFamily
-                                        font.pixelSize: Theme.fontBody
+                                        font.pixelSize: 13
                                         elide: Text.ElideLeft
                                     }
                                 }
                             }
-                        }
 
-                        // 函数键
-                        GridLayout {
-                            width: parent.width
-                            columns: 4
-                            columnSpacing: 8
-                            rowSpacing: 8
+                            // 函数键
+                            GridLayout {
+                                width: parent.width
+                                columns: 4
+                                columnSpacing: 8
+                                rowSpacing: 8
 
-                            Repeater {
-                                model: page.calcFunctions
+                                Repeater {
+                                    model: page.calcFunctions
 
-                                delegate: CalcKey {
-                                    Layout.fillWidth: true
-                                    Layout.preferredHeight: 44
-                                    label: modelData.label
-                                    compact: true
-                                    onTriggered: page.pressCalcKey(modelData.action)
+                                    delegate: CalcKey {
+                                        Layout.fillWidth: true
+                                        Layout.preferredHeight: 40
+                                        label: modelData.label
+                                        compact: true
+                                        onTriggered: page.pressCalcKey(modelData.action)
+                                    }
                                 }
                             }
-                        }
 
-                        // 数字与运算符
-                        GridLayout {
-                            width: parent.width
-                            columns: 4
-                            columnSpacing: 8
-                            rowSpacing: 8
+                            // 数字与运算符
+                            GridLayout {
+                                width: parent.width
+                                columns: 4
+                                columnSpacing: 8
+                                rowSpacing: 8
 
-                            Repeater {
-                                model: page.calcKeys
+                                Repeater {
+                                    model: page.calcKeys
 
-                                delegate: CalcKey {
-                                    Layout.fillWidth: true
-                                    Layout.preferredHeight: 54
-                                    label: modelData.label
-                                    accent: modelData.accent === true
-                                    onTriggered: page.pressCalcKey(modelData.action)
+                                    delegate: CalcKey {
+                                        Layout.fillWidth: true
+                                        Layout.preferredHeight: 48
+                                        label: modelData.label
+                                        kind: modelData.kind ? modelData.kind : "digit"
+                                        onTriggered: page.pressCalcKey(modelData.action)
+                                    }
                                 }
                             }
                         }
@@ -954,28 +1014,28 @@ Item {
             }
 
             // ─────────────────────────────────────────────────────
-            // 函数图像
+            // 函数图像：固定画布（不拖拽 / 不缩放 / 无重置视图）
             // ─────────────────────────────────────────────────────
             RowLayout {
                 spacing: 16
 
-                // 左侧：表达式与 AI
+                // 左侧：表达式 + 预设 + 数学键盘
                 Rectangle {
-                    Layout.preferredWidth: 320
+                    Layout.preferredWidth: 340
                     Layout.fillHeight: true
-                    radius: Theme.radiusCard
-                    color: Theme.surface
+                    radius: 22
+                    gradient: Theme.paperGradient
                     border.width: 1
-                    border.color: Theme.separator
+                    border.color: Theme.withAlpha(Theme.gold, 0.5)
 
                     Flickable {
                         id: plotPanelFlick
 
                         anchors.fill: parent
-                        anchors.margins: 18
+                        anchors.margins: 16
                         clip: true
                         contentWidth: width
-                        contentHeight: plotPanel.height
+                        contentHeight: plotPanel.height + 4
                         boundsBehavior: Flickable.StopAtBounds
 
                         ScrollBar.vertical: AppScrollBar {
@@ -988,12 +1048,30 @@ Item {
                             width: plotPanelFlick.width
                             spacing: 10
 
-                            Text {
-                                text: "函数表达式"
-                                color: Theme.textPrimary
-                                font.family: Theme.fontFamily
-                                font.pixelSize: Theme.fontBody
-                                font.weight: Font.DemiBold
+                            Item {
+                                width: parent.width
+                                height: 20
+
+                                Rectangle {
+                                    anchors.left: parent.left
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    width: 3
+                                    height: 13
+                                    radius: 1.5
+                                    color: Theme.gold
+                                }
+
+                                Text {
+                                    anchors.left: parent.left
+                                    anchors.leftMargin: 10
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    text: "函数表达式"
+                                    color: Theme.textPrimary
+                                    font.family: Theme.fontFamily
+                                    font.pixelSize: 14
+                                    font.weight: Font.DemiBold
+                                    font.letterSpacing: 0.4
+                                }
                             }
 
                             Text {
@@ -1006,7 +1084,34 @@ Item {
                                 lineHeight: 1.3
                             }
 
-                            // 模式选择只改变量键与提示，不改变文本解析
+                            // 固定视图说明
+                            Item {
+                                width: parent.width
+                                height: fixedNote.implicitHeight
+
+                                Rectangle {
+                                    x: 1
+                                    y: 5
+                                    width: 5
+                                    height: 5
+                                    radius: 2.5
+                                    color: Theme.gold
+                                }
+
+                                Text {
+                                    id: fixedNote
+                                    x: 12
+                                    width: parent.width - 12
+                                    text: "固定视图 · 自动适配坐标范围，画布不拖拽、不缩放"
+                                    color: Theme.textSecondary
+                                    font.family: Theme.fontFamily
+                                    font.pixelSize: Theme.fontMicro
+                                    wrapMode: Text.WordWrap
+                                    lineHeight: 1.25
+                                }
+                            }
+
+                            // 模式选择：只改变量键与提示，不改变文本解析
                             Row {
                                 width: parent.width
                                 spacing: 6
@@ -1020,24 +1125,46 @@ Item {
                                     ]
 
                                     delegate: Rectangle {
+                                        id: modePill
+
+                                        readonly property bool active: page.plotModePreference === modelData.mode
+
                                         width: (parent.width - 18) / 4
-                                        height: 32
-                                        radius: Theme.radiusControl
-                                        color: page.plotModePreference === modelData.mode
-                                               ? Theme.primarySoft : Theme.surface
+                                        height: 30
+                                        radius: 15
+                                        color: modePill.active
+                                               ? Theme.primary
+                                               : (modeMouse.containsMouse ? Theme.goldSoft : "#FFFDF8")
                                         border.width: 1
-                                        border.color: Theme.separator
+                                        border.color: modePill.active
+                                                      ? Theme.withAlpha(Theme.goldBright, 0.55)
+                                                      : (modeMouse.containsMouse ? Theme.gold : Theme.border)
+
+                                        Behavior on color {
+                                            ColorAnimation {
+                                                duration: Theme.durationFast
+                                                easing.type: Easing.OutCubic
+                                            }
+                                        }
+
+                                        Behavior on border.color {
+                                            ColorAnimation {
+                                                duration: Theme.durationFast
+                                                easing.type: Easing.OutCubic
+                                            }
+                                        }
 
                                         Text {
                                             anchors.centerIn: parent
                                             text: modelData.label
-                                            color: page.plotModePreference === modelData.mode
-                                                   ? Theme.primary : Theme.textPrimary
+                                            color: modePill.active ? Theme.white : Theme.textSecondary
                                             font.family: Theme.fontFamily
-                                            font.pixelSize: Theme.fontCaption
+                                            font.pixelSize: 12
+                                            font.weight: modePill.active ? Font.DemiBold : Font.Normal
                                         }
 
                                         MouseArea {
+                                            id: modeMouse
                                             anchors.fill: parent
                                             hoverEnabled: true
                                             cursorShape: Qt.PointingHandCursor
@@ -1053,7 +1180,7 @@ Item {
                                 text: "当前识别为：" + (page.plotDetectedKind === "parametric"
                                       ? "参数方程" : (page.plotDetectedKind === "implicit"
                                                       ? "隐式方程" : "直角坐标"))
-                                color: Theme.textTertiary
+                                color: Theme.primary
                                 font.family: Theme.fontFamily
                                 font.pixelSize: Theme.fontMicro
                             }
@@ -1062,9 +1189,11 @@ Item {
                                 id: plotField
 
                                 width: parent.width
-                                height: 104
+                                height: 100
                                 text: page.plotText
                                 selectByMouse: true
+                                selectionColor: Theme.primary
+                                selectedTextColor: Theme.white
                                 color: Theme.textPrimary
                                 font.family: Theme.fontFamily
                                 font.pixelSize: Theme.fontBody
@@ -1075,58 +1204,46 @@ Item {
                                 bottomPadding: 10
 
                                 background: Rectangle {
-                                    radius: Theme.radiusControl
-                                    color: plotField.activeFocus ? Theme.surface : Theme.surfaceAlt
+                                    radius: 12
+                                    color: plotField.activeFocus ? "#FFFFFF" : "#FFFDF8"
                                     border.width: 1
                                     border.color: plotField.activeFocus
                                                   ? Theme.primary
-                                                  : Theme.withAlpha(Theme.maskBase, 0.06)
+                                                  : Theme.border
                                 }
 
-                                onTextChanged: page.plotText = text
-                            }
-
-                            MathKeypad {
-                                width: parent.width
-                                target: plotField
-                                variableKeys: page.plotVariableKeys
-                            }
-
-                            Row {
-                                spacing: 8
-
-                                ToolAction {
-                                    width: 110
-                                    height: 40
-                                    primary: true
-                                    text: "绘制"
-                                    // 连点合并：同一帧内的重复点击只算一次
-                                    onClicked: page.requestDraw()
-                                }
-
-                                ToolAction {
-                                    width: 84
-                                    height: 40
-                                    text: "清空"
-                                    onClicked: {
-                                        page.plotText = ""
-                                        plotField.text = ""
-                                        page.hasPlot = false
-                                        page.plotPaths = []
+                                onTextChanged: {
+                                    page.plotText = text
+                                    // 用户开始修改表达式后立即清除旧错误，画布回到「等待绘制」
+                                    if (page.plotError.length > 0)
                                         page.plotError = ""
-                                        plotCanvas.requestPaint()
-                                    }
                                 }
                             }
 
-                            Text {
+                            // 图形预设
+                            Item {
                                 width: parent.width
-                                visible: page.plotError.length > 0
-                                text: page.plotError
-                                color: Theme.danger
-                                font.family: Theme.fontFamily
-                                font.pixelSize: Theme.fontCaption
-                                wrapMode: Text.WordWrap
+                                height: 16
+
+                                Text {
+                                    anchors.left: parent.left
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    text: "图形预设"
+                                    color: Theme.textSecondary
+                                    font.family: Theme.fontFamily
+                                    font.pixelSize: Theme.fontMicro
+                                    font.weight: Font.DemiBold
+                                    font.letterSpacing: 0.8
+                                }
+
+                                Text {
+                                    anchors.right: parent.right
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    text: "点选即绘制"
+                                    color: Theme.textTertiary
+                                    font.family: Theme.fontFamily
+                                    font.pixelSize: Theme.fontMicro
+                                }
                             }
 
                             Flow {
@@ -1156,21 +1273,39 @@ Item {
                                     ]
 
                                     delegate: Rectangle {
-                                        width: presetLabel.implicitWidth + 20
+                                        width: presetLabel.implicitWidth + 22
                                         height: 26
                                         radius: 13
                                         color: presetMouse.containsMouse
-                                               ? Theme.primarySoft : Theme.surfaceAlt
+                                               ? Theme.goldSoft : Theme.surfaceAlt
                                         border.width: 1
-                                        border.color: Theme.withAlpha(Theme.maskBase, 0.05)
+                                        border.color: presetMouse.containsMouse
+                                                      ? Theme.gold
+                                                      : Theme.withAlpha(Theme.gold, 0.2)
+
+                                        Behavior on color {
+                                            ColorAnimation {
+                                                duration: Theme.durationFast
+                                                easing.type: Easing.OutCubic
+                                            }
+                                        }
+
+                                        Behavior on border.color {
+                                            ColorAnimation {
+                                                duration: Theme.durationFast
+                                                easing.type: Easing.OutCubic
+                                            }
+                                        }
 
                                         Text {
                                             id: presetLabel
                                             anchors.centerIn: parent
                                             text: modelData.label
-                                            color: Theme.primary
+                                            color: presetMouse.containsMouse
+                                                   ? Theme.textPrimary : Theme.primary
                                             font.family: Theme.fontFamily
                                             font.pixelSize: Theme.fontMicro
+                                            font.weight: Font.DemiBold
                                         }
 
                                         MouseArea {
@@ -1184,97 +1319,95 @@ Item {
                                 }
                             }
 
+                            // 绘制 / 清空
+                            Row {
+                                spacing: 8
+
+                                ToolAction {
+                                    width: 108
+                                    height: 40
+                                    primary: true
+                                    text: "绘制"
+                                    // 连点合并：同一帧内的重复点击只算一次
+                                    onClicked: page.requestDraw()
+                                }
+
+                                ToolAction {
+                                    width: 80
+                                    height: 40
+                                    text: "清空"
+                                    onClicked: page.clearPlot()
+                                }
+                            }
+
                             Rectangle {
                                 width: parent.width
                                 height: 1
-                                color: Theme.separator
+                                color: Theme.divider
                             }
 
-                            Text {
-                                text: "AI 生成"
-                                color: Theme.textPrimary
-                                font.family: Theme.fontFamily
-                                font.pixelSize: Theme.fontBody
-                                font.weight: Font.DemiBold
-                            }
-
-                            TextField {
-                                id: aiField
-
+                            MathKeypad {
                                 width: parent.width
-                                height: 42
-                                text: page.aiPrompt
-                                placeholderText: "画个爱心 / 画个抛物线"
-                                placeholderTextColor: Theme.textTertiary
-                                selectByMouse: true
-                                color: Theme.textPrimary
-                                font.family: Theme.fontFamily
-                                font.pixelSize: Theme.fontBody
-                                leftPadding: 12
-
-                                background: Rectangle {
-                                    radius: Theme.radiusControl
-                                    color: aiField.activeFocus ? Theme.surface : Theme.surfaceAlt
-                                    border.width: 1
-                                    border.color: aiField.activeFocus
-                                                  ? Theme.primary
-                                                  : Theme.withAlpha(Theme.maskBase, 0.06)
-                                }
-
-                                onTextChanged: page.aiPrompt = text
-                                onAccepted: page.generateByAI()
+                                target: plotField
+                                variableKeys: page.plotVariableKeys
                             }
 
-                            ToolAction {
+                            Item {
                                 width: parent.width
-                                height: 40
-                                primary: true
-                                // 生成中仍可点：同一按钮切换为「取消生成」，中断在途请求
-                                enabled: true
-                                text: page.aiBusy ? "取消生成" : "AI 生成函数"
-                                onClicked: {
-                                    // 连点防御：双击的第二下不能把刚发起的生成立刻取消
-                                    if (page.aiBusy) {
-                                        if (Date.now() - page.aiStartedAt >= 800)
-                                            backendBridge.aiManager.abort()
-                                    } else {
-                                        page.generateByAI()
-                                    }
-                                }
-                            }
-
-                            Text {
-                                width: parent.width
-                                visible: page.aiStatus.length > 0
-                                text: page.aiStatus
-                                color: Theme.textSecondary
-                                font.family: Theme.fontFamily
-                                font.pixelSize: Theme.fontMicro
-                                wrapMode: Text.WordWrap
+                                height: 2
                             }
                         }
                     }
                 }
 
-                // 右侧：白底网格画布
+                // 右侧：深墨固定画布（无任何鼠标交互）
                 Rectangle {
                     Layout.fillWidth: true
                     Layout.fillHeight: true
-                    radius: Theme.radiusCard
-                    color: Theme.surface
+                    radius: 22
+                    gradient: Theme.heroGradient
                     border.width: 1
-                    border.color: Theme.separator
+                    border.color: Theme.withAlpha(Theme.gold, 0.55)
                     clip: true
+
+                    // 顶部信息条：左侧固定视图徽标、右侧坐标范围图例，避免压住刻度
+                    Item {
+                        id: canvasTopBar
+
+                        anchors.top: parent.top
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        height: 44
+
+                        Rectangle {
+                            anchors.left: parent.left
+                            anchors.right: parent.right
+                            anchors.bottom: parent.bottom
+                            anchors.leftMargin: 14
+                            anchors.rightMargin: 14
+                            height: 1
+                            color: Theme.withAlpha(Theme.goldBright, 0.14)
+                        }
+                    }
+
+                    // 画布区：位于顶部信息条之下，无任何鼠标交互
+                    Item {
+                        id: canvasArea
+
+                        anchors.top: canvasTopBar.bottom
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.bottom: parent.bottom
+                    }
 
                     Canvas {
                         id: plotCanvas
 
-                        anchors.fill: parent
-                        anchors.margins: 14
-
+                        anchors.fill: canvasArea
                         onWidthChanged: requestPaint()
                         onHeightChanged: requestPaint()
                         onVisibleChanged: if (visible) requestPaint()
+                        Component.onCompleted: requestPaint()
 
                         Connections {
                             target: page
@@ -1290,28 +1423,45 @@ Item {
                             function onPlotPathsChanged() {
                                 plotCanvas.requestPaint()
                             }
+
+                            function onPlotBoundsChanged() {
+                                plotCanvas.requestPaint()
+                            }
                         }
 
                         onPaint: {
                             var ctx = getContext("2d")
                             ctx.setTransform(1, 0, 0, 1, 0, 0)
                             ctx.clearRect(0, 0, width, height)
-                            if (!page.hasPlot || width <= 0 || height <= 0)
+                            if (width <= 0 || height <= 0)
                                 return
 
-                            var bounds = page.viewBounds
+                            // 固定视图：直接使用自动适配后的 plotBounds
+                            var bounds = page.plotBounds
                             var spanX = bounds.xmax - bounds.xmin
                             var spanY = bounds.ymax - bounds.ymin
-                            if (spanX <= 0 || spanY <= 0)
+                            if (!isFinite(spanX) || !isFinite(spanY) || spanX <= 0 || spanY <= 0)
                                 return
 
-                            var scaleX = width / spanX
-                            var scaleY = height / spanY
+                            // 绘图区留白：左侧给 y 刻度、底部给 x 刻度
+                            var padLeft = 38
+                            var padRight = 18
+                            var padTop = 18
+                            var padBottom = 26
+                            var plotW = Math.max(1, width - padLeft - padRight)
+                            var plotH = Math.max(1, height - padTop - padBottom)
+
+                            var scaleX = plotW / spanX
+                            var scaleY = plotH / spanY
                             if (bounds.uniform)
                                 scaleX = scaleY = Math.min(scaleX, scaleY)
 
-                            var offsetX = (width - spanX * scaleX) / 2
-                            var offsetY = (height - spanY * scaleY) / 2
+                            var offsetX = padLeft + (plotW - spanX * scaleX) / 2
+                            var offsetY = padTop + (plotH - spanY * scaleY) / 2
+                            var plotLeft = offsetX
+                            var plotRight = offsetX + spanX * scaleX
+                            var plotTop = offsetY
+                            var plotBottom = offsetY + spanY * scaleY
 
                             function mapX(value) {
                                 return offsetX + (value - bounds.xmin) * scaleX
@@ -1321,194 +1471,363 @@ Item {
                                 return offsetY + (bounds.ymax - value) * scaleY
                             }
 
-                            // 网格步长取 1 / 2 / 5 × 10^n，保证格子数量适中
-                            var rawStep = spanX / 9
-                            var step = Math.pow(10, Math.floor(Math.log(rawStep) / Math.LN10))
-                            var multiple = rawStep / step
-                            if (multiple >= 5)
-                                step *= 10
-                            else if (multiple >= 2)
-                                step *= 5
-                            else if (multiple >= 1)
-                                step *= 2
-
-                            ctx.lineWidth = 1
-                            ctx.strokeStyle = String(Theme.divider)
-                            ctx.beginPath()
-                            var startX = Math.ceil(bounds.xmin / step) * step
-                            for (var gx = startX; gx <= bounds.xmax; gx += step) {
-                                var px = mapX(gx)
-                                ctx.moveTo(px, 0)
-                                ctx.lineTo(px, height)
+                            // 网格步长取 1 / 2 / 5 × 10^n，x / y 各自适配，避免极端范围刷出上万条线
+                            function niceStep(span, targetCount) {
+                                var raw = span / Math.max(1, targetCount)
+                                if (!isFinite(raw) || raw <= 0)
+                                    return 1
+                                var base = Math.pow(10, Math.floor(Math.log(raw) / Math.LN10))
+                                var multiple = raw / base
+                                if (multiple >= 5)
+                                    return base * 10
+                                if (multiple >= 2)
+                                    return base * 5
+                                if (multiple >= 1)
+                                    return base * 2
+                                return base
                             }
-                            var startY = Math.ceil(bounds.ymin / step) * step
-                            for (var gy = startY; gy <= bounds.ymax; gy += step) {
-                                var py = mapY(gy)
-                                ctx.moveTo(0, py)
-                                ctx.lineTo(width, py)
+
+                            function formatTick(value, stepValue) {
+                                if (Math.abs(value) < stepValue * 1e-6)
+                                    value = 0
+                                // 极大数值用科学计数法，避免刻度文字超出左侧留白
+                                if (Math.abs(value) >= 10000)
+                                    return value.toExponential(1)
+                                var decimals = stepValue >= 1
+                                               ? 0
+                                               : Math.min(3, Math.max(1, Math.ceil(-Math.log(stepValue) / Math.LN10)))
+                                return value.toFixed(decimals)
+                            }
+
+                            // 背景微光：左上青玉、右上鎏金
+                            var jadeGlow = ctx.createRadialGradient(width * 0.14, height * 0.1, 0,
+                                                                    width * 0.14, height * 0.1,
+                                                                    Math.max(width, height) * 0.78)
+                            jadeGlow.addColorStop(0.0, "rgba(47,145,124,0.22)")
+                            jadeGlow.addColorStop(0.5, "rgba(30,110,99,0.08)")
+                            jadeGlow.addColorStop(1.0, "rgba(30,110,99,0)")
+                            ctx.fillStyle = jadeGlow
+                            ctx.fillRect(0, 0, width, height)
+
+                            var goldGlow = ctx.createRadialGradient(width * 0.94, height * 0.06, 0,
+                                                                    width * 0.94, height * 0.06,
+                                                                    Math.max(width, height) * 0.55)
+                            goldGlow.addColorStop(0.0, "rgba(231,189,121,0.16)")
+                            goldGlow.addColorStop(0.5, "rgba(192,143,75,0.05)")
+                            goldGlow.addColorStop(1.0, "rgba(192,143,75,0)")
+                            ctx.fillStyle = goldGlow
+                            ctx.fillRect(0, 0, width, height)
+
+                            var stepX = niceStep(spanX, 8)
+                            var stepY = niceStep(spanY, 6)
+                            var firstX = Math.ceil(bounds.xmin / stepX)
+                            var lastX = Math.floor(bounds.xmax / stepX)
+                            var firstY = Math.ceil(bounds.ymin / stepY)
+                            var lastY = Math.floor(bounds.ymax / stepY)
+                            var labelEveryX = Math.max(1, Math.ceil((lastX - firstX + 1) / 6))
+                            var labelEveryY = Math.max(1, Math.ceil((lastY - firstY + 1) / 5))
+
+                            // 细网格
+                            ctx.lineWidth = 1
+                            ctx.strokeStyle = "rgba(231,189,121,0.11)"
+                            ctx.beginPath()
+                            for (var ix = firstX; ix <= lastX; ++ix) {
+                                var gridX = mapX(ix * stepX)
+                                ctx.moveTo(gridX, plotTop)
+                                ctx.lineTo(gridX, plotBottom)
+                            }
+                            for (var iy = firstY; iy <= lastY; ++iy) {
+                                var gridY = mapY(iy * stepY)
+                                ctx.moveTo(plotLeft, gridY)
+                                ctx.lineTo(plotRight, gridY)
                             }
                             ctx.stroke()
 
                             // 坐标轴
-                            ctx.strokeStyle = String(Theme.borderStrong)
+                            ctx.strokeStyle = "rgba(231,189,121,0.46)"
                             ctx.lineWidth = 1.2
                             ctx.beginPath()
                             if (bounds.xmin <= 0 && bounds.xmax >= 0) {
                                 var axisX = mapX(0)
-                                ctx.moveTo(axisX, 0)
-                                ctx.lineTo(axisX, height)
+                                ctx.moveTo(axisX, plotTop)
+                                ctx.lineTo(axisX, plotBottom)
                             }
                             if (bounds.ymin <= 0 && bounds.ymax >= 0) {
                                 var axisY = mapY(0)
-                                ctx.moveTo(0, axisY)
-                                ctx.lineTo(width, axisY)
+                                ctx.moveTo(plotLeft, axisY)
+                                ctx.lineTo(plotRight, axisY)
                             }
                             ctx.stroke()
 
-                            // 曲线：按进度逐个点生长
+                            // 图框
+                            ctx.strokeStyle = "rgba(231,189,121,0.16)"
+                            ctx.lineWidth = 1
+                            ctx.beginPath()
+                            ctx.moveTo(plotLeft, plotTop)
+                            ctx.lineTo(plotRight, plotTop)
+                            ctx.lineTo(plotRight, plotBottom)
+                            ctx.lineTo(plotLeft, plotBottom)
+                            ctx.closePath()
+                            ctx.stroke()
+
+                            // 刻度文字
+                            ctx.font = "10px 'Microsoft YaHei UI'"
+                            ctx.fillStyle = "rgba(191,212,204,0.66)"
+                            ctx.textAlign = "center"
+                            ctx.textBaseline = "top"
+                            for (var tx = firstX; tx <= lastX; ++tx) {
+                                if ((tx - firstX) % labelEveryX !== 0)
+                                    continue
+                                var labelX = tx * stepX
+                                ctx.fillText(formatTick(labelX, stepX), mapX(labelX), plotBottom + 7)
+                            }
+                            ctx.textAlign = "right"
+                            ctx.textBaseline = "middle"
+                            for (var ty = firstY; ty <= lastY; ++ty) {
+                                if ((ty - firstY) % labelEveryY !== 0)
+                                    continue
+                                var labelY = ty * stepY
+                                ctx.fillText(formatTick(labelY, stepY), plotLeft - 7, mapY(labelY))
+                            }
+
+                            if (!page.hasPlot)
+                                return
+
                             var paths = page.plotPaths
-                            var limit = Math.max(1, Math.ceil(paths.length * page.plotProgress))
+                            var progress = Math.max(0.0, Math.min(1.0, page.plotProgress))
                             var tipX = 0
                             var tipY = 0
                             var hasTip = false
 
-                            ctx.strokeStyle = String(Theme.primary)
-                            ctx.lineWidth = 2
+                            function traceCurve() {
+                                ctx.beginPath()
+                                if (paths.length > 1) {
+                                    var limit = Math.max(1, Math.ceil(paths.length * progress))
+                                    for (var p = 0; p < paths.length && p < limit; ++p) {
+                                        var segment = paths[p]
+                                        if (!segment || segment.length < 2)
+                                            continue
+                                        ctx.moveTo(mapX(segment[0][0]), mapY(segment[0][1]))
+                                        for (var s = 1; s < segment.length; ++s) {
+                                            ctx.lineTo(mapX(segment[s][0]), mapY(segment[s][1]))
+                                            tipX = mapX(segment[s][0])
+                                            tipY = mapY(segment[s][1])
+                                            hasTip = true
+                                        }
+                                    }
+                                } else if (paths.length === 1) {
+                                    var path = paths[0]
+                                    var count = Math.max(2, Math.ceil(path.length * progress))
+                                    ctx.moveTo(mapX(path[0][0]), mapY(path[0][1]))
+                                    for (var k = 1; k < count; ++k)
+                                        ctx.lineTo(mapX(path[k][0]), mapY(path[k][1]))
+                                    var last = path[count - 1]
+                                    tipX = mapX(last[0])
+                                    tipY = mapY(last[1])
+                                    hasTip = true
+                                }
+                            }
+
                             ctx.lineJoin = "round"
                             ctx.lineCap = "round"
 
-                            if (paths.length > 1) {
-                                // 多段曲线：隐式方程的等值线是两点短段，而显式函数在
-                                // 断点（tan / 1÷x）之后也会被切成多段。这里必须遍历
-                                // 每段的全部点，否则显式曲线只剩每段的前两个点。
-                                ctx.beginPath()
-                                for (var p = 0; p < paths.length && p < limit; ++p) {
-                                    var segment = paths[p]
-                                    if (!segment || segment.length < 2)
-                                        continue
-                                    ctx.moveTo(mapX(segment[0][0]), mapY(segment[0][1]))
-                                    for (var s = 1; s < segment.length; ++s) {
-                                        ctx.lineTo(mapX(segment[s][0]), mapY(segment[s][1]))
-                                        tipX = mapX(segment[s][0])
-                                        tipY = mapY(segment[s][1])
-                                        hasTip = true
-                                    }
-                                }
-                                ctx.stroke()
-                            } else if (paths.length === 1) {
-                                // 单条长路径按进度截断，视觉上像从起点一点点描出来
-                                var path = paths[0]
-                                var count = Math.max(2, Math.ceil(path.length * page.plotProgress))
+                            // 光晕层：让曲线在深墨底上更立体
+                            ctx.strokeStyle = "rgba(79,195,169,0.24)"
+                            ctx.lineWidth = 7
+                            traceCurve()
+                            ctx.stroke()
 
-                                ctx.beginPath()
-                                ctx.moveTo(mapX(path[0][0]), mapY(path[0][1]))
-                                for (var k = 1; k < count; ++k)
-                                    ctx.lineTo(mapX(path[k][0]), mapY(path[k][1]))
-                                ctx.stroke()
+                            // 主线：青玉 → 鎏金渐变
+                            var curveGradient = ctx.createLinearGradient(plotLeft, plotBottom,
+                                                                         plotRight, plotTop)
+                            curveGradient.addColorStop(0.0, "#4FC3A9")
+                            curveGradient.addColorStop(0.55, "#8BE0C8")
+                            curveGradient.addColorStop(1.0, "#E7BD79")
+                            ctx.strokeStyle = curveGradient
+                            ctx.lineWidth = 2.4
+                            traceCurve()
+                            ctx.stroke()
 
-                                var last = path[count - 1]
-                                tipX = mapX(last[0])
-                                tipY = mapY(last[1])
-                                hasTip = true
-                            }
-
-                            if (hasTip && page.plotProgress < 1.0) {
+                            // 生长动画端点
+                            if (hasTip && progress < 1.0) {
                                 ctx.beginPath()
-                                ctx.arc(tipX, tipY, 3.2, 0, Math.PI * 2)
-                                ctx.fillStyle = String(Theme.primary)
+                                ctx.arc(tipX, tipY, 8, 0, Math.PI * 2)
+                                ctx.fillStyle = "rgba(231,189,121,0.22)"
+                                ctx.fill()
+                                ctx.beginPath()
+                                ctx.arc(tipX, tipY, 4, 0, Math.PI * 2)
+                                ctx.fillStyle = "#E7BD79"
+                                ctx.fill()
+                                ctx.beginPath()
+                                ctx.arc(tipX, tipY, 1.8, 0, Math.PI * 2)
+                                ctx.fillStyle = "#FFF8E8"
                                 ctx.fill()
                             }
                         }
                     }
 
-                    MouseArea {
-                        id: plotGesture
-
-                        anchors.fill: parent
-                        hoverEnabled: true
-
-                        property point lastPoint
-                        property bool panning: false
-
-                        onPressed: function(mouse) {
-                            lastPoint = Qt.point(mouse.x, mouse.y)
-                            panning = true
-                            page.finishGrowth()
-                        }
-
-                        onPositionChanged: function(mouse) {
-                            if (!pressed || !page.hasPlot)
-                                return
-                            page.panView(lastPoint.x - mouse.x, lastPoint.y - mouse.y,
-                                         width, height)
-                            lastPoint = Qt.point(mouse.x, mouse.y)
-                            plotCanvas.requestPaint()
-                        }
-
-                        onReleased: {
-                            if (panning)
-                                resampleTimer.restart()
-                            panning = false
-                        }
-
-                        onDoubleClicked: page.resetView()
-
-                        onWheel: function(wheel) {
-                            if (!page.hasPlot)
-                                return
-                            var ax = wheel.x / Math.max(1, width)
-                            var ay = wheel.y / Math.max(1, height)
-                            page.finishGrowth()
-                            page.zoomView(wheel.angleDelta.y > 0 ? 1.2 : 1 / 1.2, ax, ay)
-                            resampleTimer.restart()
-                            plotCanvas.requestPaint()
-                        }
-                    }
-
-                    Text {
-                        anchors.centerIn: parent
+                    // 空状态 / 表达式错误提示（放在画布中央，不挤压左侧面板与按钮）
+                    Column {
+                        anchors.centerIn: canvasArea
+                        spacing: 6
                         visible: !page.hasPlot
-                        text: "在左侧输入表达式后点击「绘制」"
-                        color: Theme.textTertiary
-                        font.family: Theme.fontFamily
-                        font.pixelSize: Theme.fontBody
+                        width: Math.min(320, canvasArea.width - 60)
+
+                        Canvas {
+                            anchors.horizontalCenter: parent.horizontalCenter
+                            width: 64
+                            height: 40
+
+                            onPaint: {
+                                var ctx = getContext("2d")
+                                ctx.clearRect(0, 0, width, height)
+                                ctx.lineWidth = 1
+                                ctx.strokeStyle = "rgba(231,189,121,0.2)"
+                                for (var i = 1; i < 4; ++i) {
+                                    ctx.beginPath()
+                                    ctx.moveTo(0, height * i / 4)
+                                    ctx.lineTo(width, height * i / 4)
+                                    ctx.stroke()
+                                }
+                                for (var j = 1; j < 5; ++j) {
+                                    ctx.beginPath()
+                                    ctx.moveTo(width * j / 5, 0)
+                                    ctx.lineTo(width * j / 5, height)
+                                    ctx.stroke()
+                                }
+                                ctx.strokeStyle = "rgba(231,189,121,0.46)"
+                                ctx.beginPath()
+                                ctx.moveTo(0, height / 2)
+                                ctx.lineTo(width, height / 2)
+                                ctx.stroke()
+                                ctx.beginPath()
+                                ctx.moveTo(width / 2, 0)
+                                ctx.lineTo(width / 2, height)
+                                ctx.stroke()
+
+                                ctx.beginPath()
+                                for (var k = 0; k <= 40; ++k) {
+                                    var x = k / 40 * width
+                                    var y = height * 0.52 - Math.sin(k / 40 * Math.PI * 2) * height * 0.28
+                                    if (k === 0)
+                                        ctx.moveTo(x, y)
+                                    else
+                                        ctx.lineTo(x, y)
+                                }
+                                ctx.strokeStyle = "#4FC3A9"
+                                ctx.lineWidth = 2
+                                ctx.lineJoin = "round"
+                                ctx.lineCap = "round"
+                                ctx.stroke()
+                            }
+                        }
+
+                        Text {
+                            anchors.horizontalCenter: parent.horizontalCenter
+                            text: page.plotError.length > 0 ? "无法绘制" : "等待绘制"
+                            color: page.plotError.length > 0 ? "#F4A58E" : Theme.onHero
+                            font.family: Theme.fontFamily
+                            font.pixelSize: 15
+                            font.weight: Font.DemiBold
+                            font.letterSpacing: 1
+                        }
+
+                        Text {
+                            width: parent.width
+                            horizontalAlignment: Text.AlignHCenter
+                            text: page.plotError.length > 0
+                                  ? page.plotError
+                                  : "在左侧输入表达式，或点选一个预设"
+                            color: page.plotError.length > 0 ? "#F3C9B8" : Theme.onHeroFaint
+                            font.family: Theme.fontFamily
+                            font.pixelSize: page.plotError.length > 0
+                                            ? Theme.fontCaption : Theme.fontMicro
+                            wrapMode: Text.WordWrap
+                            lineHeight: 1.25
+                        }
+
+                        Text {
+                            anchors.horizontalCenter: parent.horizontalCenter
+                            visible: page.plotError.length > 0
+                            text: "修改左侧表达式后再点「绘制」"
+                            color: Theme.onHeroFaint
+                            font.family: Theme.fontFamily
+                            font.pixelSize: Theme.fontMicro
+                        }
                     }
 
+                    // 固定视图徽标
+                    Rectangle {
+                        anchors.left: parent.left
+                        anchors.top: parent.top
+                        anchors.leftMargin: 14
+                        anchors.topMargin: 9
+                        width: fixedBadgeRow.implicitWidth + 22
+                        height: 26
+                        radius: 13
+                        color: Theme.withAlpha(Theme.ink, 0.62)
+                        border.width: 1
+                        border.color: Theme.withAlpha(Theme.goldBright, 0.34)
+
+                        Row {
+                            id: fixedBadgeRow
+                            anchors.centerIn: parent
+                            spacing: 6
+
+                            Item {
+                                width: 5
+                                height: 14
+
+                                Rectangle {
+                                    anchors.centerIn: parent
+                                    width: 5
+                                    height: 5
+                                    radius: 2.5
+                                    color: Theme.goldBright
+                                }
+                            }
+
+                            Text {
+                                text: "固定视图 · 自动适配"
+                                color: Theme.goldBright
+                                font.family: Theme.fontFamily
+                                font.pixelSize: 10
+                                font.letterSpacing: 0.6
+                            }
+                        }
+                    }
+
+                    // 坐标范围图例：来自 plotBounds
                     Rectangle {
                         anchors.right: parent.right
-                        anchors.bottom: parent.bottom
+                        anchors.top: parent.top
                         anchors.rightMargin: 14
-                        anchors.bottomMargin: 12
+                        anchors.topMargin: 10
+                        visible: page.hasPlot
                         width: legendText.implicitWidth + 20
                         height: 24
                         radius: 12
-                        color: Theme.withAlpha(Theme.white, 0.86)
+                        color: Theme.withAlpha(Theme.ink, 0.6)
+                        border.width: 1
+                        border.color: Theme.withAlpha(Theme.goldBright, 0.24)
 
                         Text {
                             id: legendText
                             anchors.centerIn: parent
-                            text: "x ∈ [" + page.viewBounds.xmin.toFixed(1) + ", "
-                                  + page.viewBounds.xmax.toFixed(1) + "]"
-                            color: Theme.textTertiary
+                            text: "x ∈ [" + page.formatBound(page.plotBounds.xmin) + ", "
+                                  + page.formatBound(page.plotBounds.xmax) + "]  ·  y ∈ ["
+                                  + page.formatBound(page.plotBounds.ymin) + ", "
+                                  + page.formatBound(page.plotBounds.ymax) + "]"
+                            color: Theme.onHeroMuted
                             font.family: Theme.fontFamily
                             font.pixelSize: 10
                         }
-                    }
-
-                    ToolAction {
-                        anchors.top: parent.top
-                        anchors.right: parent.right
-                        anchors.margins: 12
-                        width: 96
-                        height: 32
-                        text: "重置视图"
-                        onClicked: page.resetView()
                     }
                 }
             }
 
             // ─────────────────────────────────────────────────────
-            // 倒计时
+            // 倒计时（希沃白板风）
             // ─────────────────────────────────────────────────────
             CountdownTab {
             }
@@ -1516,14 +1835,7 @@ Item {
     }
 
     // ─────────────────────────────────────────────────────────────
-    // 文本 AI 未配置密钥：统一引导弹窗（零信任，不发任何请求）
-    // ─────────────────────────────────────────────────────────────
-    AiKeyDialog {
-        id: keyDialog
-    }
-
-    // ─────────────────────────────────────────────────────────────
-    // 顶部模式切换
+    // 顶部模式切换：墨玉玻璃胶囊 + 鎏金选中块
     // ─────────────────────────────────────────────────────────────
     component ToolSegment: Item {
         id: control
@@ -1536,22 +1848,42 @@ Item {
         Rectangle {
             anchors.fill: parent
             radius: height / 2
-            color: Theme.surfaceAlt
+            gradient: Gradient {
+                orientation: Gradient.Horizontal
+                GradientStop { position: 0.0; color: "#0B211F" }
+                GradientStop { position: 1.0; color: "#163A34" }
+            }
             border.width: 1
-            border.color: Theme.withAlpha(Theme.maskBase, 0.035)
+            border.color: Theme.withAlpha(Theme.gold, 0.46)
+        }
+
+        // 顶部细金高光
+        Rectangle {
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.top: parent.top
+            anchors.leftMargin: 20
+            anchors.rightMargin: 20
+            anchors.topMargin: 1
+            height: 1
+            color: Theme.withAlpha(Theme.goldBright, 0.3)
         }
 
         Rectangle {
+            id: activePill
+
             x: 4 + control.currentIndex * control.segmentWidth
             y: 4
             width: control.segmentWidth
             height: control.height - 8
             radius: height / 2
-            color: Theme.surface
+            gradient: Theme.goldGradient
+            border.width: 1
+            border.color: Theme.withAlpha(Theme.white, 0.42)
 
             Behavior on x {
                 NumberAnimation {
-                    duration: 220
+                    duration: Theme.durationNormal
                     easing.type: Easing.OutCubic
                 }
             }
@@ -1570,10 +1902,11 @@ Item {
 
                     property bool hovered: false
                     property bool down: false
+                    readonly property bool active: control.currentIndex === index
 
                     width: control.segmentWidth
                     height: control.height
-                    scale: down ? 0.95 : (hovered ? 1.01 : 1.0)
+                    scale: down ? 0.95 : (hovered ? 1.015 : 1.0)
 
                     Behavior on scale {
                         NumberAnimation {
@@ -1582,22 +1915,46 @@ Item {
                         }
                     }
 
-                    Text {
+                    Row {
                         anchors.centerIn: parent
-                        text: modelData
-                        color: control.currentIndex === index
-                               ? Theme.primary
-                               : (tabRoot.hovered ? Theme.textPrimary : Theme.textSecondary)
-                        font.family: Theme.fontFamily
-                        font.pixelSize: Theme.fontBody
-                        font.weight: control.currentIndex === index
-                                     ? Font.DemiBold
-                                     : Font.Normal
+                        spacing: 6
 
-                        Behavior on color {
-                            ColorAnimation {
-                                duration: Theme.durationFast
-                                easing.type: Easing.OutCubic
+                        Item {
+                            width: 5
+                            height: 20
+                            opacity: tabRoot.active ? 1 : 0
+
+                            Rectangle {
+                                anchors.centerIn: parent
+                                width: 5
+                                height: 5
+                                radius: 2.5
+                                color: Theme.ink
+                            }
+
+                            Behavior on opacity {
+                                NumberAnimation {
+                                    duration: Theme.durationFast
+                                    easing.type: Easing.OutCubic
+                                }
+                            }
+                        }
+
+                        Text {
+                            text: modelData
+                            color: tabRoot.active
+                                   ? Theme.ink
+                                   : (tabRoot.hovered ? Theme.onHero : Theme.onHeroMuted)
+                            font.family: Theme.fontFamily
+                            font.pixelSize: Theme.fontBody
+                            font.weight: tabRoot.active ? Font.Bold : Font.Normal
+                            font.letterSpacing: 0.6
+
+                            Behavior on color {
+                                ColorAnimation {
+                                    duration: Theme.durationFast
+                                    easing.type: Easing.OutCubic
+                                }
                             }
                         }
                     }
@@ -1610,7 +1967,7 @@ Item {
                         onExited: tabRoot.hovered = false
                         onPressedChanged: tabRoot.down = pressed
                         onClicked: {
-                            if (control.currentIndex !== index)
+                            if (!tabRoot.active)
                                 control.selected(index)
                         }
                     }
@@ -1620,18 +1977,25 @@ Item {
     }
 
     // ─────────────────────────────────────────────────────────────
-    // 计算器按键
+    // 计算器按键：暖白纸键 / 鎏金运算符 / 朱砂 AC / 青玉等号
+    // 键帽为完整圆角块，不叠加任何底边线或阴影条。
     // ─────────────────────────────────────────────────────────────
     component CalcKey: Item {
         id: key
 
         property string label: ""
-        property bool accent: false
+        // digit / op / clear / equals / back
+        property string kind: "digit"
         property bool compact: false
         signal triggered()
 
+        readonly property bool opKey: kind === "op"
+        readonly property bool clearKey: kind === "clear"
+        readonly property bool equalsKey: kind === "equals"
+        readonly property bool backKey: kind === "back"
+
         implicitWidth: 88
-        implicitHeight: 52
+        implicitHeight: 48
         scale: mouse.pressed ? 0.94 : (mouse.containsMouse ? 1.02 : 1.0)
 
         Behavior on scale {
@@ -1654,14 +2018,34 @@ Item {
 
         Rectangle {
             anchors.fill: parent
-            radius: 14
-            color: key.accent
-                   ? (mouse.containsMouse ? Theme.primarySoftGreen : Theme.primarySoft)
-                   : (mouse.containsMouse ? Theme.surfaceAlt : Theme.surface)
+            radius: key.compact ? 12 : 15
+            color: {
+                if (key.equalsKey)
+                    return mouse.containsMouse ? "#2F917C" : Theme.primary
+                if (key.clearKey)
+                    return mouse.containsMouse ? "#F8E2DA" : Theme.cinnabarSoft
+                if (key.opKey)
+                    return mouse.containsMouse ? "#F3E6CD" : Theme.goldSoft
+                if (key.backKey)
+                    return mouse.containsMouse ? "#F3E6CD" : "#FBF6EC"
+                if (key.compact)
+                    return mouse.containsMouse ? "#FFF6E8" : "#FBF6EC"
+                return mouse.containsMouse ? "#FFF6E8" : "#FFFFFF"
+            }
             border.width: 1
-            border.color: key.accent
-                          ? Theme.withAlpha(Theme.primary, 0.22)
-                          : Theme.withAlpha(Theme.maskBase, 0.06)
+            border.color: {
+                if (key.equalsKey)
+                    return mouse.containsMouse ? Theme.goldBright : Theme.withAlpha(Theme.gold, 0.7)
+                if (key.clearKey)
+                    return mouse.containsMouse ? Theme.cinnabar : Theme.withAlpha(Theme.cinnabar, 0.32)
+                if (key.opKey)
+                    return mouse.containsMouse ? Theme.gold : Theme.withAlpha(Theme.gold, 0.42)
+                if (key.backKey)
+                    return mouse.containsMouse ? Theme.gold : Theme.withAlpha(Theme.gold, 0.32)
+                if (key.compact)
+                    return mouse.containsMouse ? Theme.gold : Theme.withAlpha(Theme.gold, 0.24)
+                return mouse.containsMouse ? Theme.gold : Theme.border
+            }
 
             Behavior on color {
                 ColorAnimation {
@@ -1669,11 +2053,33 @@ Item {
                     easing.type: Easing.OutCubic
                 }
             }
+
+            Behavior on border.color {
+                ColorAnimation {
+                    duration: Theme.durationFast
+                    easing.type: Easing.OutCubic
+                }
+            }
+
+            // 键帽顶部柔光，增加纸键的微微隆起感（不是底边线）
+            Rectangle {
+                anchors.fill: parent
+                anchors.margins: 1
+                radius: key.compact ? 11 : 14
+                gradient: Gradient {
+                    orientation: Gradient.Vertical
+                    GradientStop {
+                        position: 0.0
+                        color: key.equalsKey ? "#45FFFFFF" : "#55FFFFFF"
+                    }
+                    GradientStop { position: 0.48; color: "#00FFFFFF" }
+                }
+            }
         }
 
         Rectangle {
             anchors.fill: parent
-            radius: 14
+            radius: key.compact ? 12 : 15
             color: Theme.black
             opacity: mouse.pressed ? 0.07 : 0.0
             visible: opacity > 0.001
@@ -1686,27 +2092,21 @@ Item {
             }
         }
 
-        // 底部内沿微阴影：用纯 Rectangle 叠一条 1–2px 的半透明内沿模拟阴影，
-        // 不引入任何特效元素，跟随按键圆角与按压 translate 动效一起移动。
-        Rectangle {
-            anchors.left: parent.left
-            anchors.right: parent.right
-            anchors.bottom: parent.bottom
-            anchors.leftMargin: 1
-            anchors.rightMargin: 1
-            anchors.bottomMargin: 1
-            height: 2
-            radius: 14
-            color: Theme.withAlpha(Theme.maskBase, 0.05)
-        }
-
         Text {
             anchors.centerIn: parent
             text: key.label
-            color: key.accent ? Theme.primary : Theme.textPrimary
+            color: key.equalsKey
+                   ? Theme.white
+                   : (key.clearKey
+                      ? Theme.cinnabar
+                      : ((key.opKey || key.backKey || key.compact)
+                         ? Theme.primary : Theme.textPrimary))
             font.family: Theme.fontFamily
-            font.pixelSize: key.compact ? 14 : 20
-            font.weight: Font.DemiBold
+            font.pixelSize: key.compact
+                            ? 14
+                            : (key.equalsKey ? 22
+                               : (key.clearKey ? 16 : (key.backKey ? 18 : 20)))
+            font.weight: (key.equalsKey || key.clearKey) ? Font.Bold : Font.DemiBold
         }
 
         MouseArea {
@@ -1719,7 +2119,7 @@ Item {
     }
 
     // ─────────────────────────────────────────────────────────────
-    // 操作按钮
+    // 操作按钮：主按钮青玉渐变、次按钮暖白纸卡
     // ─────────────────────────────────────────────────────────────
     component ToolAction: Item {
         id: button
@@ -1753,29 +2153,40 @@ Item {
         }
 
         Rectangle {
+            id: actionBody
+
             anchors.fill: parent
             radius: height / 2
-            gradient: Gradient {
-                orientation: Gradient.Horizontal
-                GradientStop {
-                    position: 0.0
-                    color: button.primary ? Theme.primary : Theme.surface
-                }
-                GradientStop {
-                    position: 1.0
-                    color: button.primary ? Theme.primaryEnd : Theme.surface
+            color: button.primary
+                   ? (mouse.containsMouse ? "#2F917C" : Theme.primary)
+                   : (mouse.containsMouse ? Theme.goldSoft : "#FFFDF8")
+            border.width: 1
+            border.color: button.primary
+                          ? (mouse.containsMouse ? Theme.goldBright
+                                                 : Theme.withAlpha(Theme.gold, 0.55))
+                          : (mouse.containsMouse ? Theme.gold : Theme.border)
+
+            Behavior on color {
+                ColorAnimation {
+                    duration: Theme.durationFast
+                    easing.type: Easing.OutCubic
                 }
             }
-            border.width: button.primary ? 0 : 1
-            border.color: Theme.border
+
+            Behavior on border.color {
+                ColorAnimation {
+                    duration: Theme.durationFast
+                    easing.type: Easing.OutCubic
+                }
+            }
         }
 
         Rectangle {
-            anchors.fill: parent
-            radius: height / 2
+            anchors.fill: actionBody
+            radius: actionBody.radius
             color: button.primary ? Theme.white : Theme.primarySoft
             opacity: mouse.containsMouse && button.enabled
-                     ? (button.primary ? 0.10 : 0.55)
+                     ? (button.primary ? 0.12 : 0.55)
                      : 0.0
 
             Behavior on opacity {
@@ -1793,6 +2204,7 @@ Item {
             font.family: Theme.fontFamily
             font.pixelSize: Theme.fontBody
             font.weight: Font.DemiBold
+            font.letterSpacing: 0.6
         }
 
         MouseArea {

@@ -33,11 +33,10 @@
         <file>qml/components/GroupedList.qml</file>
         <file>qml/components/ListRow.qml</file>
         <file>qml/components/PrimaryButton.qml</file>
-        <file>qml/components/DiagnosisDialog.qml</file>
         <file>qml/components/MathKeypad.qml</file>
         <file>qml/components/CountdownTab.qml</file>
         <file>qml/components/DrawSettingsDialog.qml</file>
-        <file>qml/components/AiKeyDialog.qml</file>
+        <file>qml/components/AuroraBackground.qml</file>
 
         <file>assets/app-icon-512.png</file>
         <file>audio/spin.wav</file>

@@ -3,13 +3,13 @@ import QtQuick
 import ".."
 
 /*!
-    实心多彩大转盘。
-    - 高饱和现代色盘，Canvas ctx.fill() 绘制实心扇形 + 白色分割线
-    - 选项文字沿半径向外放射，纯白 14px 加粗 + 深色阴影
-    - 纯白中心轴，带微弱内阴影与灰色“签”字
-    - 白色立体外圈（带阴影与内倒角）
-    - 顶部白色水滴指针
-    - startSpin()：3 秒 OutQuart 旋转，结束后发出 finished()
+    墨玉金签大转盘。
+    - 青玉 / 朱砂 / 鎏金 / 黛蓝 / 紫檀色盘，Canvas 单次绘制实心扇形 + 细金分割线
+    - 盘面叠加柔和高光、中心暖光与边缘暗角，外圈为鎏金立体环 + 24 颗金钉
+    - 选项文字沿半径向外放射：深色扇区用象牙白、金/琥珀扇区用墨色，均带柔和投影
+    - 中心轴为暖白宣纸/玉盘质感 + 鎏金外圈 + 墨绿「签」字
+    - 顶部指针为金边玉滴（鎏金外壳 + 青玉内芯 + 金铆钉）
+    - startSpin()：3 秒 OutQuart 旋转，结束后发出 finished()；权重/旋转几何逻辑保持不变
 */
 Item {
     id: wheelRoot
@@ -46,10 +46,16 @@ Item {
     property bool motionEnabled: true
 
     // ── onPaint 只读缓存（把每帧重复的 JS 计算挪出绘制回调）──
-    // 撞色盘、标签字符串、字体串与截断结果都只算一次；调色板提到属性上，避免每次重绘新建数组。
+    // 墨玉金签色盘：青玉、朱砂、鎏金、黛蓝、紫檀、松绿、琥珀、石板蓝、深青、酒红。
+    // 深浅交替，避免相邻扇区糊成一片；第 2、6 位为亮金/琥珀，文字改用墨色。
     readonly property var sectorPalette: [
-        "#1E6BFF", "#FF2D95", "#FFD400", "#00C2FF", "#FF5A1F",
-        "#9B4DFF", "#00E58A", "#FF3B30", "#FF8A00", "#3D5AFE"
+        "#1F6F65", "#B94734", "#D2A24A", "#2B6E8F", "#6B3F5E",
+        "#2E7D5B", "#C48A45", "#3D5A80", "#245E5A", "#7A3F45"
+    ]
+    // 与 sectorPalette 一一对应：true 表示该扇区用墨色文字（亮金/琥珀）
+    readonly property var sectorInkText: [
+        false, false, true, false, false,
+        false, true, false, false, false
     ]
     property var labelTexts: []
     property var fontCache: ({})
@@ -378,7 +384,7 @@ Item {
     }
 
     // ═════════════════════════════════════════════════════════════
-    // 旋转盘面：实心扇形 + 放射文字
+    // 旋转盘面：墨玉金签色盘 + 细金分割线 + 高光 + 放射文字
     // ═════════════════════════════════════════════════════════════
     Item {
         id: disc
@@ -402,6 +408,7 @@ Item {
 
                 // 先清屏：下面任何一条防御性 return 都不会留下上一帧的残影
                 var ctx = getContext("2d")
+                ctx.setTransform(1, 0, 0, 1, 0, 0)
                 ctx.clearRect(0, 0, width, height)
 
                 // 名单为空：没有可画的标签，直接放弃这一帧（不进入任何除法）
@@ -479,11 +486,20 @@ Item {
                         return
                 }
 
-                // 高饱和撞色盘（常量提到属性上，不再每次重绘新建数组）
+                // 墨玉金签色盘（常量提到属性上，不再每次重绘新建数组）
                 var palette = wheelRoot.sectorPalette
+                var inkText = wheelRoot.sectorInkText
 
-                // 1. 实心扇形 + 已中签置灰 + 加粗白色分割线
-                var separator = Math.max(3, radius * 0.012)
+                // 1. 实心扇形 + 已中签置灰 + 鎏金细分割线
+                var separator = Math.max(2.0, radius * 0.008)
+
+                // 扇区内侧柔光：所有扇区共用同一份径向渐变（只建一次，避免循环里反复建对象）
+                var innerLight = ctx.createRadialGradient(cx, cy, radius * 0.10,
+                                                          cx, cy, radius)
+                innerLight.addColorStop(0.0, "rgba(255,248,232,0.16)")
+                innerLight.addColorStop(0.45, "rgba(255,248,232,0.03)")
+                innerLight.addColorStop(0.78, "rgba(0,0,0,0.0)")
+                innerLight.addColorStop(1.0, "rgba(0,0,0,0.16)")
 
                 for (var i = 0; i < count; ++i) {
                     var a0 = sectorStarts[i]
@@ -498,45 +514,60 @@ Item {
                     ctx.fillStyle = palette[i % palette.length]
                     ctx.fill()
 
+                    // 贴近圆心一侧略亮、外缘略暗，让平涂色块有“玉面”过渡
+                    ctx.fillStyle = innerLight
+                    ctx.fill()
+
                     // 防连抽：已经中签的扇区压暗，提示它本轮概率为 0
                     var isDimmed = wheelRoot.dimmed && i < wheelRoot.dimmed.length
                                    && wheelRoot.dimmed[i] === true
                     if (isDimmed) {
-                        ctx.fillStyle = "rgba(12,18,28,0.58)"
+                        ctx.fillStyle = "rgba(7,18,16,0.58)"
                         ctx.fill()
                     }
 
-                    ctx.strokeStyle = "rgba(255,255,255,0.96)"
+                    // 鎏金细分割线：比旧白色粗线更克制，也更有签筒的仪式感
+                    ctx.strokeStyle = "rgba(243,214,160,0.82)"
                     ctx.lineWidth = separator
                     ctx.lineJoin = "round"
                     ctx.stroke()
                 }
 
-                // 2. 顶层玻璃高光，保留色彩饱和度
+                // 2. 顶层玻璃高光：左上暖光 + 右下轻暗角，保留色彩饱和度
+                ctx.save()
+                ctx.beginPath()
+                ctx.arc(cx, cy, radius, 0, pi2)
+                ctx.clip()
+
                 var sheen = ctx.createLinearGradient(cx - radius, cy - radius,
                                                      cx + radius, cy + radius)
-                sheen.addColorStop(0.0, "rgba(255,255,255,0.16)")
-                sheen.addColorStop(0.42, "rgba(255,255,255,0.035)")
-                sheen.addColorStop(0.72, "rgba(0,0,0,0.025)")
-                sheen.addColorStop(1.0, "rgba(0,0,0,0.085)")
+                sheen.addColorStop(0.0, "rgba(255,248,232,0.22)")
+                sheen.addColorStop(0.34, "rgba(255,248,232,0.05)")
+                sheen.addColorStop(0.56, "rgba(255,248,232,0.0)")
+                sheen.addColorStop(0.82, "rgba(0,0,0,0.07)")
+                sheen.addColorStop(1.0, "rgba(0,0,0,0.18)")
 
-                ctx.beginPath()
-                ctx.arc(cx, cy, radius, 0, pi2)
                 ctx.fillStyle = sheen
-                ctx.fill()
+                ctx.fillRect(cx - radius, cy - radius, radius * 2, radius * 2)
 
-                // 3. 盘面边缘的轻微暗角，让外圈更有嵌入感
-                var vignette = ctx.createRadialGradient(cx, cy, radius * 0.76,
+                // 盘面边缘暗角，让外圈更有嵌入感
+                var vignette = ctx.createRadialGradient(cx, cy, radius * 0.74,
                                                         cx, cy, radius)
                 vignette.addColorStop(0.0, "rgba(0,0,0,0)")
-                vignette.addColorStop(1.0, "rgba(0,0,0,0.10)")
-
-                ctx.beginPath()
-                ctx.arc(cx, cy, radius, 0, pi2)
+                vignette.addColorStop(1.0, "rgba(0,0,0,0.20)")
                 ctx.fillStyle = vignette
-                ctx.fill()
+                ctx.fillRect(cx - radius, cy - radius, radius * 2, radius * 2)
 
-                // 4. 放射文字：选项多时整体外移、字号缩小并留出上下间距
+                // 盘面内缘一圈细金线
+                ctx.beginPath()
+                ctx.arc(cx, cy, Math.max(0, radius - 1.2), 0, pi2)
+                ctx.lineWidth = 2
+                ctx.strokeStyle = "rgba(231,189,121,0.42)"
+                ctx.stroke()
+
+                ctx.restore()
+
+                // 3. 放射文字：选项多时整体外移、字号缩小并留出上下间距
                 // 使用通用 sans-serif，避免 Canvas 字体库找不到品牌字体时回退成默认 10px
                 var crowded = count > 8
                 // 文字中心到圆心的距离：密集时更靠外，远离中心与盘面边缘
@@ -593,14 +624,21 @@ Item {
 
                     var text = wheelRoot.fitLabelText(ctx, labels[j], drawSize, textWidth)
 
-                    // 深色阴影向右下偏移一层，再叠纯白主体：
-                    // 比依赖 shadowBlur 更稳定，浅色/高饱和扇区上都能看清
-                    ctx.fillStyle = "rgba(0,0,0,0.55)"
-                    ctx.fillText(text, 1, flipped ? -1.6 : 1.6)
-
+                    var slot = j % palette.length
+                    var onLight = inkText[slot] === true
                     var textDimmed = wheelRoot.dimmed && j < wheelRoot.dimmed.length
                                      && wheelRoot.dimmed[j] === true
-                    ctx.fillStyle = textDimmed ? "rgba(255,255,255,0.55)" : "#FFFFFF"
+
+                    // 柔和投影：深色扇区用墨影，亮金扇区用浅影；比依赖 shadowBlur 更稳定
+                    ctx.fillStyle = onLight ? "rgba(255,248,232,0.38)"
+                                            : "rgba(0,0,0,0.50)"
+                    ctx.fillText(text, 1, flipped ? -1.6 : 1.6)
+
+                    if (textDimmed)
+                        ctx.fillStyle = onLight ? "rgba(20,35,31,0.48)"
+                                                : "rgba(255,248,232,0.42)"
+                    else
+                        ctx.fillStyle = onLight ? "#14231F" : "#FFF8E8"
                     ctx.fillText(text, 0, 0)
                     ctx.restore()
                 }
@@ -609,7 +647,7 @@ Item {
     }
 
     // ═════════════════════════════════════════════════════════════
-    // 白色外圈：立体阴影 + 内倒角
+    // 鎏金外圈：立体金环 + 内外倒角 + 高光/暗部弧 + 24 颗金钉
     // ═════════════════════════════════════════════════════════════
     Canvas {
         id: ringCanvas
@@ -626,6 +664,7 @@ Item {
                 return
 
             var ctx = getContext("2d")
+            ctx.setTransform(1, 0, 0, 1, 0, 0)
             ctx.clearRect(0, 0, width, height)
 
             var cx = width / 2
@@ -638,56 +677,96 @@ Item {
             var ringRadius = radius + ring / 2
             var pi2 = Math.PI * 2
 
-            // 外圈投影：先画一层带阴影的白环
+            // 外圈轨道：两条极淡的金线，把转盘“托”在舞台里
+            ctx.beginPath()
+            ctx.arc(cx, cy, radius + ring + 7, 0, pi2)
+            ctx.lineWidth = 1.2
+            ctx.strokeStyle = "rgba(231,189,121,0.30)"
+            ctx.stroke()
+
+            ctx.beginPath()
+            ctx.arc(cx, cy, radius + ring + 12, 0, pi2)
+            ctx.lineWidth = 1
+            ctx.strokeStyle = "rgba(231,189,121,0.12)"
+            ctx.stroke()
+
+            // 外圈投影：先画一层带阴影的金环
             ctx.save()
             ctx.beginPath()
             ctx.arc(cx, cy, ringRadius, 0, pi2)
             ctx.lineWidth = ring
-            ctx.strokeStyle = "#FFFFFF"
-            ctx.shadowColor = "rgba(17,24,39,0.22)"
-            ctx.shadowBlur = Math.max(10, ring * 1.8)
+            ctx.strokeStyle = "#C08F4B"
+            ctx.shadowColor = "rgba(0,0,0,0.55)"
+            ctx.shadowBlur = Math.max(12, ring * 2.2)
             ctx.shadowOffsetX = 0
-            ctx.shadowOffsetY = Math.max(3, ring * 0.35)
+            ctx.shadowOffsetY = Math.max(4, ring * 0.45)
             ctx.stroke()
             ctx.restore()
 
-            // 纯白立体环
-            var ringGradient = ctx.createLinearGradient(cx, cy - ringRadius,
-                                                        cx, cy + ringRadius)
-            ringGradient.addColorStop(0.0, "#FFFFFF")
-            ringGradient.addColorStop(0.55, "#FFFFFF")
-            ringGradient.addColorStop(1.0, "#F2F5FA")
+            // 鎏金立体环：上亮下暗
+            var gold = ctx.createLinearGradient(cx, cy - ringRadius, cx, cy + ringRadius)
+            gold.addColorStop(0.0, "#F8E7C2")
+            gold.addColorStop(0.26, "#E7BD79")
+            gold.addColorStop(0.52, "#CB9C54")
+            gold.addColorStop(0.76, "#A97A38")
+            gold.addColorStop(1.0, "#7E5A25")
 
             ctx.beginPath()
             ctx.arc(cx, cy, ringRadius, 0, pi2)
             ctx.lineWidth = ring
-            ctx.strokeStyle = ringGradient
+            ctx.strokeStyle = gold
             ctx.stroke()
 
-            // 最外缘细灰边，让白环在白底上也能被看见
+            // 内外缘：内缘深金压边、外缘浅金提亮
             ctx.beginPath()
-            ctx.arc(cx, cy, radius + ring + 0.5, 0, pi2)
-            ctx.lineWidth = 1.5
-            ctx.strokeStyle = "rgba(17,24,39,0.16)"
-            ctx.stroke()
-
-            // 内倒角：一圈高光 + 一圈极淡内阴影
-            ctx.beginPath()
-            ctx.arc(cx, cy, radius - 0.75, 0, pi2)
-            ctx.lineWidth = 2
-            ctx.strokeStyle = "rgba(255,255,255,0.88)"
+            ctx.arc(cx, cy, radius + 0.9, 0, pi2)
+            ctx.lineWidth = 1.6
+            ctx.strokeStyle = "rgba(74,48,14,0.72)"
             ctx.stroke()
 
             ctx.beginPath()
-            ctx.arc(cx, cy, radius - 3.5, 0, pi2)
-            ctx.lineWidth = 3
-            ctx.strokeStyle = "rgba(17,24,39,0.08)"
+            ctx.arc(cx, cy, radius + ring - 0.9, 0, pi2)
+            ctx.lineWidth = 1.4
+            ctx.strokeStyle = "rgba(255,242,210,0.55)"
             ctx.stroke()
+
+            // 环面上半圈高光 + 下半圈暗部
+            ctx.beginPath()
+            ctx.arc(cx, cy, ringRadius - ring * 0.16, Math.PI * 1.10, Math.PI * 1.90)
+            ctx.lineWidth = Math.max(1.6, ring * 0.24)
+            ctx.lineCap = "round"
+            ctx.strokeStyle = "rgba(255,250,235,0.58)"
+            ctx.stroke()
+
+            ctx.beginPath()
+            ctx.arc(cx, cy, ringRadius + ring * 0.14, Math.PI * 0.12, Math.PI * 0.88)
+            ctx.lineWidth = Math.max(1.4, ring * 0.20)
+            ctx.lineCap = "round"
+            ctx.strokeStyle = "rgba(60,38,10,0.34)"
+            ctx.stroke()
+
+            // 24 颗金钉：沿环面均匀分布，像签筒口沿的铆钉
+            var studR = Math.max(1.8, ring * 0.17)
+            for (var k = 0; k < 24; ++k) {
+                var ang = k * pi2 / 24 - Math.PI / 2
+                var sx = cx + Math.cos(ang) * ringRadius
+                var sy = cy + Math.sin(ang) * ringRadius
+
+                ctx.beginPath()
+                ctx.arc(sx, sy, studR * 1.3, 0, pi2)
+                ctx.fillStyle = "rgba(70,46,14,0.55)"
+                ctx.fill()
+
+                ctx.beginPath()
+                ctx.arc(sx, sy - studR * 0.16, studR, 0, pi2)
+                ctx.fillStyle = "rgba(255,246,220,0.94)"
+                ctx.fill()
+            }
         }
     }
 
     // ═════════════════════════════════════════════════════════════
-    // 中心轴：纯白圆盘 + 微弱内阴影 + 灰色“签”
+    // 中心轴：暖白宣纸/玉盘 + 鎏金外圈 + 青玉内环 + 墨绿「签」
     // ═════════════════════════════════════════════════════════════
     Item {
         id: hub
@@ -710,6 +789,7 @@ Item {
 
             onPaint: {
                 var ctx = getContext("2d")
+                ctx.setTransform(1, 0, 0, 1, 0, 0)
                 ctx.clearRect(0, 0, width, height)
 
                 var cx = width / 2
@@ -719,67 +799,131 @@ Item {
                     return
 
                 var pi2 = Math.PI * 2
+                var rim = Math.max(3.2, radius * 0.085)
+                var bodyR = Math.max(1, radius - rim)
 
-                // 立体投影
+                // 立体投影：暖墨色柔影
                 ctx.save()
                 ctx.beginPath()
                 ctx.arc(cx, cy + 1.5, radius, 0, pi2)
-                ctx.fillStyle = "#FFFFFF"
-                ctx.shadowColor = "rgba(15,23,42,0.38)"
-                ctx.shadowBlur = 13
+                ctx.fillStyle = "#F7F0E0"
+                ctx.shadowColor = "rgba(0,0,0,0.52)"
+                ctx.shadowBlur = Math.max(13, radius * 0.55)
                 ctx.shadowOffsetX = 0
-                ctx.shadowOffsetY = 6
+                ctx.shadowOffsetY = Math.max(5, radius * 0.24)
                 ctx.fill()
                 ctx.restore()
 
-                // 盘面渐变
-                var body = ctx.createLinearGradient(cx, cy - radius,
-                                                    cx, cy + radius)
-                body.addColorStop(0.0, "#FFFFFF")
-                body.addColorStop(0.55, "#FBFCFE")
-                body.addColorStop(1.0, "#E9EEF6")
+                // 鎏金外圈
+                var rimGradient = ctx.createLinearGradient(cx, cy - radius, cx, cy + radius)
+                rimGradient.addColorStop(0.0, "#F8E7C2")
+                rimGradient.addColorStop(0.30, "#E7BD79")
+                rimGradient.addColorStop(0.58, "#C99A52")
+                rimGradient.addColorStop(0.82, "#A97A38")
+                rimGradient.addColorStop(1.0, "#7E5A25")
 
                 ctx.beginPath()
-                ctx.arc(cx, cy, radius, 0, pi2)
+                ctx.arc(cx, cy, bodyR + rim / 2, 0, pi2)
+                ctx.lineWidth = rim
+                ctx.strokeStyle = rimGradient
+                ctx.stroke()
+
+                // 玉盘主体：宣纸暖白，左上略亮
+                var body = ctx.createRadialGradient(cx - bodyR * 0.28, cy - bodyR * 0.34,
+                                                    bodyR * 0.08,
+                                                    cx, cy, bodyR)
+                body.addColorStop(0.0, "#FFFEF9")
+                body.addColorStop(0.42, "#FBF5E7")
+                body.addColorStop(0.78, "#F1E6CF")
+                body.addColorStop(1.0, "#DECBA8")
+
+                ctx.beginPath()
+                ctx.arc(cx, cy, bodyR, 0, pi2)
                 ctx.fillStyle = body
                 ctx.fill()
 
-                // 顶部高光
+                // 青玉内环
                 ctx.beginPath()
-                ctx.arc(cx, cy, radius - 2,
-                        Math.PI * 1.08, Math.PI * 1.92)
-                ctx.lineWidth = Math.max(2, radius * 0.09)
-                ctx.strokeStyle = "rgba(255,255,255,0.95)"
+                ctx.arc(cx, cy, bodyR * 0.78, 0, pi2)
+                ctx.lineWidth = Math.max(1.1, bodyR * 0.035)
+                ctx.strokeStyle = "rgba(30,110,99,0.40)"
                 ctx.stroke()
 
-                // 底部内阴影
+                // 金环内侧一圈细金点
+                var dotR = Math.max(1.0, bodyR * 0.032)
+                for (var d = 0; d < 12; ++d) {
+                    var da = d * pi2 / 12 - Math.PI / 2
+                    ctx.beginPath()
+                    ctx.arc(cx + Math.cos(da) * bodyR * 0.89,
+                            cy + Math.sin(da) * bodyR * 0.89, dotR, 0, pi2)
+                    ctx.fillStyle = "rgba(192,143,75,0.78)"
+                    ctx.fill()
+                }
+
+                // 顶部高光弧 + 底部内阴影弧
                 ctx.beginPath()
-                ctx.arc(cx, cy, radius - 2.5,
-                        Math.PI * 0.12, Math.PI * 0.88)
-                ctx.lineWidth = Math.max(2, radius * 0.08)
-                ctx.strokeStyle = "rgba(15,23,42,0.12)"
+                ctx.arc(cx, cy, bodyR * 0.84, Math.PI * 1.06, Math.PI * 1.82)
+                ctx.lineWidth = Math.max(2, bodyR * 0.12)
+                ctx.lineCap = "round"
+                ctx.strokeStyle = "rgba(255,255,255,0.62)"
                 ctx.stroke()
 
                 ctx.beginPath()
-                ctx.arc(cx, cy, radius, 0, pi2)
+                ctx.arc(cx, cy, bodyR * 0.84, Math.PI * 0.14, Math.PI * 0.86)
+                ctx.lineWidth = Math.max(1.8, bodyR * 0.10)
+                ctx.lineCap = "round"
+                ctx.strokeStyle = "rgba(120,90,45,0.16)"
+                ctx.stroke()
+
+                // 金圈高光与暗部
+                ctx.beginPath()
+                ctx.arc(cx, cy, bodyR + rim * 0.5, Math.PI * 1.12, Math.PI * 1.88)
+                ctx.lineWidth = Math.max(1.2, rim * 0.30)
+                ctx.lineCap = "round"
+                ctx.strokeStyle = "rgba(255,248,232,0.58)"
+                ctx.stroke()
+
+                ctx.beginPath()
+                ctx.arc(cx, cy, bodyR + rim * 0.5, Math.PI * 0.14, Math.PI * 0.86)
+                ctx.lineWidth = Math.max(1.2, rim * 0.26)
+                ctx.lineCap = "round"
+                ctx.strokeStyle = "rgba(60,38,10,0.34)"
+                ctx.stroke()
+
+                // 玉盘内缘压边
+                ctx.beginPath()
+                ctx.arc(cx, cy, bodyR - 0.6, 0, pi2)
                 ctx.lineWidth = 1
-                ctx.strokeStyle = "rgba(15,23,42,0.12)"
+                ctx.strokeStyle = "rgba(120,90,45,0.28)"
                 ctx.stroke()
             }
         }
 
         Text {
+            id: hubLabel
+
             anchors.centerIn: parent
             text: "签"
-            color: "#3D4654"
+            color: "#15564D"
             font.family: Theme.fontFamily
             font.pixelSize: Math.max(22, Math.round(hub.width * 0.30))
             font.weight: Font.Bold
         }
+
+        // 「签」字下的一小段金线
+        Rectangle {
+            anchors.horizontalCenter: parent.horizontalCenter
+            anchors.top: hubLabel.bottom
+            anchors.topMargin: 1
+            width: Math.max(12, hub.width * 0.17)
+            height: 2
+            radius: 1
+            color: Theme.withAlpha(Theme.gold, 0.85)
+        }
     }
 
     // ═════════════════════════════════════════════════════════════
-    // 顶部指针：白色水滴形，尖端指向圆心
+    // 顶部指针：金边玉滴（鎏金外壳 + 青玉内芯 + 金铆钉），尖端指向圆心
     // ═════════════════════════════════════════════════════════════
     Item {
         id: pointer
@@ -803,55 +947,109 @@ Item {
                     return
 
                 var ctx = getContext("2d")
+                ctx.setTransform(1, 0, 0, 1, 0, 0)
                 ctx.clearRect(0, 0, width, height)
 
                 // 四周留出阴影淡出空间，避免 Canvas 边界切出矩形灰边
                 var pad = wheelRoot.pointerPadding
                 var shapeWidth = width - pad * 2
-                var shapeHeight = height - pad * 2
                 var cx = width / 2
-                var radius = shapeWidth * 0.42
-                var topY = pad + radius + 2
-                var tipY = height - pad - 3
+                var r = shapeWidth * 0.42
+                var topY = pad + r + 1
+                var tipY = height - pad - 2
                 var pi2 = Math.PI * 2
 
-                var fill = ctx.createLinearGradient(0, pad, 0, height - pad)
-                fill.addColorStop(0.0, "#FFFFFF")
-                fill.addColorStop(0.58, "#FBFCFE")
-                fill.addColorStop(1.0, "#EEF2F8")
+                // 水滴轮廓：圆顶 + 收尖，尖端指向圆心
+                function dropPath(c, ccx, cTopY, cr, cTipY) {
+                    c.beginPath()
+                    c.moveTo(ccx, cTipY)
+                    c.bezierCurveTo(ccx - cr * 0.44, cTipY - (cTipY - cTopY) * 0.55,
+                                    ccx - cr, cTopY + cr * 0.66, ccx - cr, cTopY)
+                    c.arc(ccx, cTopY, cr, Math.PI, 0)
+                    c.bezierCurveTo(ccx + cr, cTopY + cr * 0.66,
+                                    ccx + cr * 0.44, cTipY - (cTipY - cTopY) * 0.55,
+                                    ccx, cTipY)
+                    c.closePath()
+                }
 
-                // 白色水滴 + 立体投影
+                // 鎏金外壳
+                var goldFill = ctx.createLinearGradient(0, topY - r, 0, tipY)
+                goldFill.addColorStop(0.0, "#F8E7C2")
+                goldFill.addColorStop(0.32, "#E7BD79")
+                goldFill.addColorStop(0.66, "#C08F4B")
+                goldFill.addColorStop(1.0, "#8A6228")
+
                 ctx.save()
-                ctx.shadowColor = "rgba(17,24,39,0.28)"
-                ctx.shadowBlur = Math.max(8, shapeWidth * 0.30)
+                ctx.shadowColor = "rgba(0,0,0,0.55)"
+                ctx.shadowBlur = Math.max(10, shapeWidth * 0.40)
                 ctx.shadowOffsetX = 0
-                ctx.shadowOffsetY = Math.max(3, shapeWidth * 0.10)
-                ctx.fillStyle = fill
-
-                ctx.beginPath()
-                ctx.moveTo(cx, tipY)
-                ctx.bezierCurveTo(cx - shapeWidth * 0.10, pad + shapeHeight * 0.62,
-                                  cx - radius, pad + shapeHeight * 0.48,
-                                  cx - radius, topY)
-                ctx.arc(cx, topY, radius, Math.PI, 0)
-                ctx.bezierCurveTo(cx + radius, pad + shapeHeight * 0.48,
-                                  cx + shapeWidth * 0.10, pad + shapeHeight * 0.62,
-                                  cx, tipY)
-                ctx.closePath()
+                ctx.shadowOffsetY = Math.max(4, shapeWidth * 0.14)
+                ctx.fillStyle = goldFill
+                dropPath(ctx, cx, topY, r, tipY)
                 ctx.fill()
                 ctx.restore()
 
-                // 细灰边，避免白色指针在白色卡片上消失
-                ctx.strokeStyle = "rgba(17,24,39,0.14)"
+                dropPath(ctx, cx, topY, r, tipY)
+                ctx.fillStyle = goldFill
+                ctx.fill()
+                ctx.strokeStyle = "rgba(255,246,220,0.55)"
                 ctx.lineWidth = 1.2
                 ctx.stroke()
 
-                // 顶部高光
-                ctx.beginPath()
-                ctx.arc(cx - radius * 0.24, topY - radius * 0.18,
-                        radius * 0.20, 0, pi2)
-                ctx.fillStyle = "rgba(255,255,255,0.95)"
+                // 青玉内芯
+                var inset = Math.max(2.6, shapeWidth * 0.085)
+                var r2 = Math.max(2, r - inset)
+                var topY2 = topY + inset * 0.30
+                var tipY2 = tipY - inset * 1.15
+
+                var jadeFill = ctx.createLinearGradient(0, topY2 - r2, 0, tipY2)
+                jadeFill.addColorStop(0.0, "#4FBCA4")
+                jadeFill.addColorStop(0.38, "#2F917C")
+                jadeFill.addColorStop(0.78, "#1F6F65")
+                jadeFill.addColorStop(1.0, "#15584F")
+
+                dropPath(ctx, cx, topY2, r2, tipY2)
+                ctx.fillStyle = jadeFill
                 ctx.fill()
+                ctx.strokeStyle = "rgba(15,48,42,0.55)"
+                ctx.lineWidth = 1
+                ctx.stroke()
+
+                // 玉芯顶部高光弧
+                ctx.beginPath()
+                ctx.arc(cx, topY2, r2 * 0.72, Math.PI * 1.08, Math.PI * 1.72)
+                ctx.lineWidth = Math.max(1.8, r2 * 0.16)
+                ctx.lineCap = "round"
+                ctx.strokeStyle = "rgba(255,255,255,0.56)"
+                ctx.stroke()
+
+                // 金铆钉：压在玉滴圆心上，像玉佩的镶口
+                var gemR = Math.max(2.2, r2 * 0.30)
+                var gemY = topY2 + r2 * 0.10
+                var gemFill = ctx.createLinearGradient(cx - gemR, gemY - gemR,
+                                                       cx + gemR, gemY + gemR)
+                gemFill.addColorStop(0.0, "#FBEBC8")
+                gemFill.addColorStop(0.5, "#E7BD79")
+                gemFill.addColorStop(1.0, "#B4833C")
+
+                ctx.beginPath()
+                ctx.arc(cx, gemY, gemR, 0, pi2)
+                ctx.fillStyle = gemFill
+                ctx.fill()
+                ctx.lineWidth = 1.2
+                ctx.strokeStyle = "rgba(84,56,18,0.72)"
+                ctx.stroke()
+
+                ctx.beginPath()
+                ctx.arc(cx - gemR * 0.26, gemY - gemR * 0.28, gemR * 0.36, 0, pi2)
+                ctx.fillStyle = "rgba(255,252,240,0.88)"
+                ctx.fill()
+
+                // 外轮廓压边
+                dropPath(ctx, cx, topY, r, tipY)
+                ctx.strokeStyle = "rgba(84,56,18,0.42)"
+                ctx.lineWidth = 1
+                ctx.stroke()
             }
         }
     }

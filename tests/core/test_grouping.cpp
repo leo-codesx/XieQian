@@ -1,7 +1,8 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
-#include <random>
+#include <cstdint>
+#include <memory>
 #include <set>
 #include <string>
 #include <utility>
@@ -11,13 +12,35 @@
 #include "xieqian/core/roster/roster.h"
 
 using xieqian::core::DrawEngine;
+using xieqian::core::DrawStrategyKind;
 using xieqian::core::Participant;
+using xieqian::core::RandomSource;
+using xieqian::core::Weight;
 
 namespace {
 
-std::mt19937_64 fixedGenerator()
+// 确定性 64 位随机源（SplitMix64）：同种子可复现，用于替代旧 mt19937_64 测试注入。
+class SplitMix64Source final : public RandomSource
 {
-    return std::mt19937_64(2024);
+   public:
+    explicit SplitMix64Source(std::uint64_t seed) : state_(seed) {}
+
+    std::uint64_t nextUInt64() override
+    {
+        state_ += 0x9E3779B97F4A7C15ULL;
+        std::uint64_t z = state_;
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+        return z ^ (z >> 31);
+    }
+
+   private:
+    std::uint64_t state_;
+};
+
+DrawEngine makeEngine(std::uint64_t seed = 2024)
+{
+    return DrawEngine(std::make_unique<SplitMix64Source>(seed));
 }
 
 std::vector<Participant> makePool(std::size_t size)
@@ -29,6 +52,7 @@ std::vector<Participant> makePool(std::size_t size)
         participant.name = "P" + std::to_string(index);
         participant.studentId = "2024" + std::to_string(100 + index);
         participant.group = "G" + std::to_string(index % 3);
+        participant.weight = static_cast<Weight>(1000 + index * 250);
         pool.push_back(participant);
     }
     return pool;
@@ -116,7 +140,7 @@ std::string seatsSignature(const std::vector<Participant> &seats)
 }  // namespace
 
 TEST_CASE("randomGroup splits ten participants into sizes 4,3,3", "[draw][grouping]") {
-    DrawEngine engine(fixedGenerator());
+    DrawEngine engine = makeEngine();
     const std::vector<Participant> pool = makePool(10);
 
     const auto groups = engine.randomGroup(pool, 3);
@@ -132,7 +156,7 @@ TEST_CASE("randomGroup splits ten participants into sizes 4,3,3", "[draw][groupi
 }
 
 TEST_CASE("randomGroup keeps every participant exactly once", "[draw][grouping]") {
-    DrawEngine engine(fixedGenerator());
+    DrawEngine engine = makeEngine();
     const std::vector<Participant> pool = makePool(10);
 
     const auto groups = engine.randomGroup(pool, 3);
@@ -153,7 +177,7 @@ TEST_CASE("randomGroup balances group sizes when count does not divide pool", "[
     };
 
     for (const auto &[people, groupCount] : cases) {
-        DrawEngine engine(fixedGenerator());
+        DrawEngine engine = makeEngine();
         const std::vector<Participant> pool = makePool(people);
 
         const auto groups = engine.randomGroup(pool, groupCount);
@@ -167,7 +191,7 @@ TEST_CASE("randomGroup balances group sizes when count does not divide pool", "[
 }
 
 TEST_CASE("randomGroup puts the remainder in the leading groups", "[draw][grouping]") {
-    DrawEngine engine(fixedGenerator());
+    DrawEngine engine = makeEngine();
     const std::vector<Participant> pool = makePool(7);
 
     const auto groups = engine.randomGroup(pool, 3);
@@ -179,7 +203,7 @@ TEST_CASE("randomGroup puts the remainder in the leading groups", "[draw][groupi
 }
 
 TEST_CASE("randomGroup clamps group count to pool size", "[draw][grouping]") {
-    DrawEngine engine(fixedGenerator());
+    DrawEngine engine = makeEngine();
     const std::vector<Participant> pool = makePool(3);
 
     const auto groups = engine.randomGroup(pool, 5);
@@ -193,7 +217,7 @@ TEST_CASE("randomGroup clamps group count to pool size", "[draw][grouping]") {
 }
 
 TEST_CASE("randomGroup returns empty on non-positive group count or empty pool", "[draw][grouping][edge]") {
-    DrawEngine engine(fixedGenerator());
+    DrawEngine engine = makeEngine();
     const std::vector<Participant> pool = makePool(5);
 
     REQUIRE(engine.randomGroup(pool, 0).empty());
@@ -203,8 +227,20 @@ TEST_CASE("randomGroup returns empty on non-positive group count or empty pool",
     REQUIRE(engine.randomGroup({}, 0).empty());
 }
 
-TEST_CASE("randomGroup preserves participant fields", "[draw][grouping]") {
-    DrawEngine engine(fixedGenerator());
+TEST_CASE("randomGroup with one group returns the whole pool", "[draw][grouping][edge]") {
+    DrawEngine engine = makeEngine();
+    const std::vector<Participant> pool = makePool(6);
+
+    const auto groups = engine.randomGroup(pool, 1);
+
+    REQUIRE(groups.size() == 1);
+    REQUIRE(groups[0].size() == pool.size());
+    REQUIRE(allNamesUnique(groups[0]));
+    REQUIRE(nameSet(groups[0]) == nameSet(pool));
+}
+
+TEST_CASE("randomGroup preserves participant fields including integer weight", "[draw][grouping]") {
+    DrawEngine engine = makeEngine();
     const std::vector<Participant> pool = makePool(6);
 
     const auto groups = engine.randomGroup(pool, 4);
@@ -212,15 +248,18 @@ TEST_CASE("randomGroup preserves participant fields", "[draw][grouping]") {
 
     REQUIRE(all.size() == pool.size());
 
-    std::vector<std::pair<std::string, std::string>> expected;
+    using Row = std::pair<std::string, Weight>;
+    std::vector<Row> expected;
     for (const Participant &participant : pool) {
-        expected.emplace_back(participant.name, participant.studentId);
+        expected.emplace_back(participant.name, participant.weight);
     }
 
-    std::vector<std::pair<std::string, std::string>> actual;
+    std::vector<Row> actual;
     for (const Participant &participant : all) {
-        actual.emplace_back(participant.name, participant.studentId);
+        actual.emplace_back(participant.name, participant.weight);
         REQUIRE_FALSE(participant.studentId.empty());
+        REQUIRE_FALSE(participant.group.empty());
+        REQUIRE(participant.enabled);
     }
 
     std::sort(expected.begin(), expected.end());
@@ -231,8 +270,8 @@ TEST_CASE("randomGroup preserves participant fields", "[draw][grouping]") {
 TEST_CASE("randomGroup is reproducible with the same seed", "[draw][grouping]") {
     const std::vector<Participant> pool = makePool(10);
 
-    DrawEngine first(fixedGenerator());
-    DrawEngine second(fixedGenerator());
+    DrawEngine first = makeEngine(2024);
+    DrawEngine second = makeEngine(2024);
 
     REQUIRE(groupsSignature(first.randomGroup(pool, 3)) == groupsSignature(second.randomGroup(pool, 3)));
     REQUIRE(groupsSignature(first.randomGroup(makePool(7), 2)) ==
@@ -240,7 +279,7 @@ TEST_CASE("randomGroup is reproducible with the same seed", "[draw][grouping]") 
 }
 
 TEST_CASE("randomGroup produces varying layouts across calls", "[draw][grouping][randomness]") {
-    DrawEngine engine(fixedGenerator());
+    DrawEngine engine = makeEngine();
     const std::vector<Participant> pool = makePool(10);
 
     std::set<std::string> signatures;
@@ -254,8 +293,56 @@ TEST_CASE("randomGroup produces varying layouts across calls", "[draw][grouping]
     REQUIRE(signatures.size() >= 2);
 }
 
+TEST_CASE("randomGroup gives every participant a chance at every group", "[draw][grouping][randomness]") {
+    DrawEngine engine = makeEngine(77);
+    const std::vector<Participant> pool = makePool(6);
+    const std::set<std::string> poolNames = nameSet(pool);
+
+    // 6 人分 2 组（每组 3 人）重复 60 次：随机打乱下同一个人始终落在一组的概率为 2^-60，
+    // 因此每个参与者都应至少在两个组里各出现过一次；同时每组人数始终为 3。
+    std::set<std::string> inFirst;
+    std::set<std::string> inSecond;
+    for (int round = 0; round < 60; ++round) {
+        const auto groups = engine.randomGroup(pool, 2);
+        REQUIRE(groups.size() == 2);
+        REQUIRE(groups[0].size() == 3);
+        REQUIRE(groups[1].size() == 3);
+        REQUIRE(allNamesUnique(flatten(groups)));
+        REQUIRE(nameSet(flatten(groups)) == poolNames);
+        for (const Participant &participant : groups[0]) {
+            inFirst.insert(participant.name);
+        }
+        for (const Participant &participant : groups[1]) {
+            inSecond.insert(participant.name);
+        }
+    }
+
+    REQUIRE(inFirst == poolNames);
+    REQUIRE(inSecond == poolNames);
+}
+
+TEST_CASE("randomGroup and randomSeat leave NoRepeat drawn history untouched", "[draw][grouping][strategy]") {
+    DrawEngine engine = makeEngine();
+    const std::vector<Participant> pool = makePool(8);
+
+    const auto drawn = engine.draw(pool, 3, DrawStrategyKind::NoRepeat);
+    REQUIRE(drawn.winners.size() == 3);
+    const std::vector<std::string> before = engine.drawnHistory();
+    REQUIRE(before.size() == 3);
+
+    for (int round = 0; round < 5; ++round) {
+        REQUIRE(engine.randomGroup(pool, 3).size() == 3);
+        REQUIRE(engine.randomSeat(pool).size() == pool.size());
+    }
+
+    REQUIRE(engine.drawnHistory() == before);
+    for (const Participant &participant : drawn.winners) {
+        REQUIRE(engine.isDrawn(participant));
+    }
+}
+
 TEST_CASE("randomSeat returns a permutation of the pool", "[draw][seat]") {
-    DrawEngine engine(fixedGenerator());
+    DrawEngine engine = makeEngine();
     const std::vector<Participant> pool = makePool(10);
 
     const auto seats = engine.randomSeat(pool);
@@ -264,8 +351,9 @@ TEST_CASE("randomSeat returns a permutation of the pool", "[draw][seat]") {
     REQUIRE(allNamesUnique(seats));
     REQUIRE(nameSet(seats) == nameSet(pool));
 
-    std::vector<std::pair<std::string, std::string>> expected;
-    std::vector<std::pair<std::string, std::string>> actual;
+    using Row = std::pair<std::string, std::string>;
+    std::vector<Row> expected;
+    std::vector<Row> actual;
     for (const Participant &participant : pool) {
         expected.emplace_back(participant.name, participant.studentId);
     }
@@ -278,7 +366,7 @@ TEST_CASE("randomSeat returns a permutation of the pool", "[draw][seat]") {
 }
 
 TEST_CASE("randomSeat leaves the source pool untouched", "[draw][seat]") {
-    DrawEngine engine(fixedGenerator());
+    DrawEngine engine = makeEngine();
     const std::vector<Participant> pool = makePool(10);
     const std::vector<Participant> before = pool;
 
@@ -291,11 +379,12 @@ TEST_CASE("randomSeat leaves the source pool untouched", "[draw][seat]") {
     for (std::size_t index = 0; index < before.size(); ++index) {
         REQUIRE(pool[index].name == before[index].name);
         REQUIRE(pool[index].studentId == before[index].studentId);
+        REQUIRE(pool[index].weight == before[index].weight);
     }
 }
 
 TEST_CASE("randomSeat handles empty and single-element pools", "[draw][seat][edge]") {
-    DrawEngine engine(fixedGenerator());
+    DrawEngine engine = makeEngine();
 
     REQUIRE(engine.randomSeat({}).empty());
 
@@ -304,10 +393,11 @@ TEST_CASE("randomSeat handles empty and single-element pools", "[draw][seat][edg
     REQUIRE(seats.size() == 1);
     REQUIRE(seats.front().name == single.front().name);
     REQUIRE(seats.front().studentId == single.front().studentId);
+    REQUIRE(seats.front().weight == single.front().weight);
 }
 
 TEST_CASE("randomSeat varies order across calls", "[draw][seat][randomness]") {
-    DrawEngine engine(fixedGenerator());
+    DrawEngine engine = makeEngine();
     const std::vector<Participant> pool = makePool(10);
 
     std::set<std::string> orders;
@@ -324,8 +414,8 @@ TEST_CASE("randomSeat varies order across calls", "[draw][seat][randomness]") {
 TEST_CASE("randomSeat is reproducible with the same seed", "[draw][seat]") {
     const std::vector<Participant> pool = makePool(8);
 
-    DrawEngine first(fixedGenerator());
-    DrawEngine second(fixedGenerator());
+    DrawEngine first = makeEngine(2024);
+    DrawEngine second = makeEngine(2024);
 
     REQUIRE(seatsSignature(first.randomSeat(pool)) == seatsSignature(second.randomSeat(pool)));
 }

@@ -6,9 +6,12 @@ import ".."
 import "../components"
 
 /*!
-    全局设置页。
-    iOS 设置页结构：大标题 + 分组卡片，卡片内用极细分割线隔开每一项；
-    音效与动效使用 iOS 开关，数据管理收在同一张卡片里。
+    全局设置页 · V1.2.8「墨玉金签」。
+    - 外观与体验：主题展示、音效、动效
+    - 数据管理：备份 / 恢复 / 抹除（只清名单、历史与防连抽状态）
+    - 数据与存储：数据文件路径、存储模式、Schema 版本与自动保存提示
+    - 隐藏入口：密码验证后进入抽签控制台（高级设置）
+    - 所有弹窗采用暖白纸卡 + 鎏金细边 + 深墨图标的统一新主题
 */
 Item {
     id: page
@@ -18,18 +21,7 @@ Item {
     property string pendingRestorePath: ""
     property string restoreError: ""
     property string developerError: ""
-    // 注意：hasAIConfig() 是后端可调用函数（没有 NOTIFY 依赖），
-    // 不能用绑定自动追踪，改为初始化 + onAiConfigChanged 里主动赋值，避免“绑定+命令式回写”混用。
-    property bool aiConfigured: false
     readonly property string developerPassword: "LuvXcm080511"
-
-    function reloadAIConfig() {
-        var config = backendBridge.getAIConfig()
-        // 留空的项不写回输入框，让 placeholder 展示内置默认值
-        apiKeyRow.text = config && config.apiKey !== undefined ? String(config.apiKey) : ""
-        apiBaseRow.text = config && config.baseUrl !== undefined ? String(config.baseUrl) : ""
-        modelRow.text = config && config.model !== undefined ? String(config.model) : ""
-    }
 
     function showToast(message) {
         toast.show(message)
@@ -57,23 +49,16 @@ Item {
             Window.window.navigate(7)
     }
 
-    function saveAIConfig() {
-        backendBridge.saveAIConfig(apiKeyRow.text, apiBaseRow.text, modelRow.text)
-        page.showToast("配置已保存")
-    }
-
-    Component.onCompleted: {
-        page.aiConfigured = backendBridge.hasAIConfig()
-        reloadAIConfig()
-    }
-
-    Connections {
-        target: backendBridge
-
-        function onAiConfigChanged() {
-            page.aiConfigured = backendBridge.hasAIConfig()
-            page.reloadAIConfig()
+    function copyDatabasePath() {
+        var path = backendBridge.databasePath
+        if (!path || path.length === 0) {
+            showToast("数据文件路径尚未确定")
+            return
         }
+        pathClipboard.selectAll()
+        pathClipboard.copy()
+        pathClipboard.deselect()
+        showToast("数据文件路径已复制")
     }
 
     Item {
@@ -81,12 +66,8 @@ Item {
         anchors.fill: parent
         anchors.margins: Theme.pagePadding
 
-        // ─────────────────────────────────────────────────────────
-        // iOS 大标题
-        // ─────────────────────────────────────────────────────────
         Item {
             id: header
-
             anchors.top: parent.top
             anchors.left: parent.left
             anchors.right: parent.right
@@ -114,7 +95,7 @@ Item {
             anchors.bottom: parent.bottom
             clip: true
             contentWidth: width
-            contentHeight: settingsColumn.height + 8
+            contentHeight: settingsColumn.height + 12
             boundsBehavior: Flickable.StopAtBounds
             flickDeceleration: 2600
 
@@ -128,43 +109,111 @@ Item {
                 width: flick.width
                 spacing: 0
 
-                GroupLabel { text: "偏好设置" }
+                // ─────────────────────────────────────────────────
+                // 外观与体验
+                // ─────────────────────────────────────────────────
+                SectionLabel {
+                    label: "外观与体验"
+                    topPadding: 2
+                }
 
                 GroupedList {
                     ListRow {
                         first: true
                         height: 64
 
-                        Column {
-                            anchors.left: parent.left
-                            anchors.leftMargin: Theme.cardPadding
-                            anchors.right: soundSwitch.left
-                            anchors.rightMargin: 12
-                            anchors.verticalCenter: parent.verticalCenter
-                            spacing: 3
+                        Item {
+                            anchors.fill: parent
 
-                            Text {
-                                text: "音效"
-                                color: Theme.textPrimary
-                                font.family: Theme.fontFamily
-                                font.pixelSize: Theme.fontBody
+                            Row {
+                                anchors.left: parent.left
+                                anchors.leftMargin: 16
+                                anchors.verticalCenter: parent.verticalCenter
+                                spacing: 12
+
+                                GlyphBadge {
+                                    glyph: "墨"
+                                    tone: "gold"
+                                }
+
+                                Column {
+                                    width: 500
+                                    spacing: 3
+
+                                    Text {
+                                        text: "主题"
+                                        color: Theme.textPrimary
+                                        font.family: Theme.fontFamily
+                                        font.pixelSize: Theme.fontBody
+                                    }
+
+                                    Text {
+                                        width: parent.width
+                                        text: "墨玉金签 · 墨玉青 / 鎏金 / 朱砂 / 宣纸"
+                                        color: Theme.textSecondary
+                                        font.family: Theme.fontFamily
+                                        font.pixelSize: Theme.fontCaption
+                                        elide: Text.ElideRight
+                                    }
+                                }
                             }
 
-                            Text {
-                                width: parent.width
-                                text: "抽取与揭晓时播放提示音"
-                                color: Theme.textSecondary
-                                font.family: Theme.fontFamily
-                                font.pixelSize: Theme.fontCaption
-                                elide: Text.ElideRight
+                            Row {
+                                anchors.right: parent.right
+                                anchors.rightMargin: 18
+                                anchors.verticalCenter: parent.verticalCenter
+                                spacing: 6
+
+                                Rectangle {
+                                    width: 14
+                                    height: 14
+                                    radius: 7
+                                    color: Theme.primary
+                                    border.width: 1
+                                    border.color: Theme.withAlpha(Theme.ink, 0.10)
+                                    anchors.verticalCenter: parent.verticalCenter
+                                }
+
+                                Rectangle {
+                                    width: 14
+                                    height: 14
+                                    radius: 7
+                                    color: Theme.gold
+                                    border.width: 1
+                                    border.color: Theme.withAlpha(Theme.ink, 0.10)
+                                    anchors.verticalCenter: parent.verticalCenter
+                                }
+
+                                Rectangle {
+                                    width: 14
+                                    height: 14
+                                    radius: 7
+                                    color: Theme.cinnabar
+                                    border.width: 1
+                                    border.color: Theme.withAlpha(Theme.ink, 0.10)
+                                    anchors.verticalCenter: parent.verticalCenter
+                                }
+
+                                Rectangle {
+                                    width: 14
+                                    height: 14
+                                    radius: 7
+                                    color: Theme.background
+                                    border.width: 1
+                                    border.color: Theme.withAlpha(Theme.ink, 0.18)
+                                    anchors.verticalCenter: parent.verticalCenter
+                                }
                             }
                         }
+                    }
 
-                        IosSwitch {
-                            id: soundSwitch
-                            anchors.right: parent.right
-                            anchors.rightMargin: Theme.cardPadding
-                            anchors.verticalCenter: parent.verticalCenter
+                    ListRow {
+                        height: 64
+
+                        ToggleRow {
+                            glyph: "音"
+                            title: "音效"
+                            subtitle: "抽取与揭晓时播放提示音"
                             checked: backendBridge.soundEnabled
                             onToggled: function(value) {
                                 backendBridge.soundEnabled = value
@@ -175,36 +224,10 @@ Item {
                     ListRow {
                         height: 64
 
-                        Column {
-                            anchors.left: parent.left
-                            anchors.leftMargin: Theme.cardPadding
-                            anchors.right: motionSwitch.left
-                            anchors.rightMargin: 12
-                            anchors.verticalCenter: parent.verticalCenter
-                            spacing: 3
-
-                            Text {
-                                text: "动效"
-                                color: Theme.textPrimary
-                                font.family: Theme.fontFamily
-                                font.pixelSize: Theme.fontBody
-                            }
-
-                            Text {
-                                width: parent.width
-                                text: "转盘旋转与揭晓的完整动画"
-                                color: Theme.textSecondary
-                                font.family: Theme.fontFamily
-                                font.pixelSize: Theme.fontCaption
-                                elide: Text.ElideRight
-                            }
-                        }
-
-                        IosSwitch {
-                            id: motionSwitch
-                            anchors.right: parent.right
-                            anchors.rightMargin: Theme.cardPadding
-                            anchors.verticalCenter: parent.verticalCenter
+                        ToggleRow {
+                            glyph: "动"
+                            title: "动效"
+                            subtitle: "转盘旋转与揭晓的完整动画"
                             checked: backendBridge.motionEnabled
                             onToggled: function(value) {
                                 backendBridge.motionEnabled = value
@@ -213,105 +236,23 @@ Item {
                     }
                 }
 
-                GroupLabel {
-                    text: "AI 配置"
+                // ─────────────────────────────────────────────────
+                // 数据管理
+                // ─────────────────────────────────────────────────
+                SectionLabel {
+                    label: "数据管理"
                     topPadding: 22
                 }
 
                 GroupedList {
                     ListRow {
                         first: true
-                        height: 68
-
-                        Column {
-                            anchors.left: parent.left
-                            anchors.leftMargin: Theme.cardPadding
-                            anchors.right: parent.right
-                            anchors.rightMargin: Theme.cardPadding
-                            anchors.verticalCenter: parent.verticalCenter
-                            spacing: 3
-
-                            Text {
-                                text: "接口配置"
-                                color: Theme.textPrimary
-                                font.family: Theme.fontFamily
-                                font.pixelSize: Theme.fontBody
-                                font.weight: Font.DemiBold
-                            }
-
-                            Text {
-                                width: parent.width
-                                text: (page.aiConfigured ? "已配置 Key。" : "尚未配置 Key。")
-                                      + "图片识别、成绩调权、颁奖词与函数生成都会使用这里的 Key"
-                                color: page.aiConfigured ? Theme.success : Theme.textSecondary
-                                font.family: Theme.fontFamily
-                                font.pixelSize: Theme.fontCaption
-                                wrapMode: Text.WordWrap
-                            }
-                        }
-                    }
-
-                    ListRow {
-                        height: 60
-
-                        FieldRow {
-                            id: apiKeyRow
-                            label: "API Key"
-                            placeholder: "填写你的 API Key"
-                            password: true
-                            maximumLength: 256
-                        }
-                    }
-
-                    ListRow {
-                        height: 60
-
-                        FieldRow {
-                            id: apiBaseRow
-                            label: "Base URL"
-                            placeholder: "https://api.deepseek.com"
-                            smallFont: true
-                            maximumLength: 512
-                        }
-                    }
-
-                    ListRow {
-                        height: 60
-
-                        FieldRow {
-                            id: modelRow
-                            label: "模型"
-                            placeholder: "deepseek-chat"
-                            maximumLength: 128
-                        }
-                    }
-                }
-
-                Item {
-                    width: parent.width
-                    height: 14
-                }
-
-                MainButton {
-                    width: parent.width
-                    height: Theme.buttonHeight
-                    label: "保存 AI 配置"
-                    onClicked: page.saveAIConfig()
-                }
-
-                GroupLabel {
-                    text: "数据管理"
-                    topPadding: 22
-                }
-
-                GroupedList {
-                    ListRow {
-                        first: true
-                        height: 62
+                        height: 66
 
                         ActionRow {
+                            glyph: "备"
                             title: "备份数据"
-                            subtitle: "导出名单、历史与设置（不含 API Key）"
+                            subtitle: "导出名单、历史与全部设置"
                             actionLabel: "备份"
                             onTriggered: {
                                 var path = backendBridge.chooseBackupPath()
@@ -319,7 +260,7 @@ Item {
                                     return
 
                                 if (backendBridge.exportData(path))
-                                    page.showToast("备份已导出（不含 API Key）")
+                                    page.showToast("备份已导出")
                                 else
                                     page.showToast("备份失败：" + backendBridge.lastError())
                             }
@@ -327,11 +268,12 @@ Item {
                     }
 
                     ListRow {
-                        height: 62
+                        height: 66
 
                         ActionRow {
+                            glyph: "复"
                             title: "恢复数据"
-                            subtitle: "从 JSON 或 data.db 备份还原全部内容"
+                            subtitle: "从 JSON 备份还原全部，或从 data.db 还原业务数据"
                             actionLabel: "恢复"
                             onTriggered: {
                                 var path = backendBridge.chooseRestorePath()
@@ -344,11 +286,13 @@ Item {
                     }
 
                     ListRow {
-                        height: 62
+                        height: 66
 
                         ActionRow {
+                            glyph: "抹"
+                            tone: "danger"
                             title: "抹除全部记录"
-                            subtitle: "名单与历史会一起消失，且不可撤销"
+                            subtitle: "清除名单、历史与防连抽状态；自定义转盘与设置保留"
                             actionLabel: "抹除"
                             destructive: true
                             onTriggered: clearDialog.open()
@@ -356,27 +300,254 @@ Item {
                     }
                 }
 
-                Item {
-                    width: parent.width
-                    height: 26
+                // ─────────────────────────────────────────────────
+                // 数据与存储
+                // ─────────────────────────────────────────────────
+                SectionLabel {
+                    label: "数据与存储"
+                    topPadding: 22
+                }
+
+                GroupedList {
+                    ListRow {
+                        first: true
+                        height: 78
+
+                        Item {
+                            anchors.fill: parent
+
+                            Row {
+                                anchors.left: parent.left
+                                anchors.leftMargin: 16
+                                anchors.verticalCenter: parent.verticalCenter
+                                spacing: 12
+
+                                GlyphBadge {
+                                    glyph: "存"
+                                    tone: "gold"
+                                }
+
+                                Column {
+                                    width: 420
+                                    spacing: 3
+
+                                    Row {
+                                        height: 20
+                                        spacing: 8
+
+                                        Text {
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            text: "数据文件"
+                                            color: Theme.textPrimary
+                                            font.family: Theme.fontFamily
+                                            font.pixelSize: Theme.fontBody
+                                        }
+
+                                        Rectangle {
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            height: 20
+                                            width: sqliteTag.implicitWidth + 14
+                                            radius: 10
+                                            color: Theme.surfaceMuted
+
+                                            Text {
+                                                id: sqliteTag
+                                                anchors.centerIn: parent
+                                                text: "SQLite"
+                                                color: Theme.textSecondary
+                                                font.family: Theme.fontFamily
+                                                font.pixelSize: 10
+                                                font.weight: Font.DemiBold
+                                            }
+                                        }
+                                    }
+
+                                    Text {
+                                        width: parent.width
+                                        text: backendBridge.databasePath.length > 0
+                                              ? backendBridge.databasePath : "（尚未确定）"
+                                        color: Theme.textSecondary
+                                        font.family: Theme.fontFamily
+                                        font.pixelSize: Theme.fontMicro
+                                        elide: Text.ElideMiddle
+                                    }
+                                }
+                            }
+
+                            CopyButton {
+                                anchors.right: parent.right
+                                anchors.rightMargin: 16
+                                anchors.verticalCenter: parent.verticalCenter
+                                onClicked: page.copyDatabasePath()
+                            }
+                        }
+                    }
+
+                    ListRow {
+                        height: 64
+
+                        Item {
+                            anchors.fill: parent
+
+                            Row {
+                                anchors.left: parent.left
+                                anchors.leftMargin: 16
+                                anchors.verticalCenter: parent.verticalCenter
+                                spacing: 12
+
+                                GlyphBadge {
+                                    glyph: "模"
+                                }
+
+                                Column {
+                                    width: 420
+                                    spacing: 3
+
+                                    Text {
+                                        text: "存储模式"
+                                        color: Theme.textPrimary
+                                        font.family: Theme.fontFamily
+                                        font.pixelSize: Theme.fontBody
+                                    }
+
+                                    Text {
+                                        width: parent.width
+                                        text: backendBridge.storageReady
+                                              ? "本地 SQLite 数据库，改动即时写入"
+                                              : (backendBridge.storageError.length > 0
+                                                 ? backendBridge.storageError
+                                                 : "当前处于只读 / 内存模式")
+                                        color: backendBridge.storageReady
+                                               ? Theme.textSecondary
+                                               : Theme.danger
+                                        font.family: Theme.fontFamily
+                                        font.pixelSize: Theme.fontCaption
+                                        elide: Text.ElideRight
+                                    }
+                                }
+                            }
+
+                            Row {
+                                anchors.right: parent.right
+                                anchors.rightMargin: 18
+                                anchors.verticalCenter: parent.verticalCenter
+                                spacing: 6
+
+                                Rectangle {
+                                    width: 7
+                                    height: 7
+                                    radius: 3.5
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    color: backendBridge.storageReady ? Theme.success : Theme.warning
+                                }
+
+                                Text {
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    text: backendBridge.storageReady ? "可读写" : "只读 / 内存"
+                                    color: backendBridge.storageReady ? Theme.success : Theme.warning
+                                    font.family: Theme.fontFamily
+                                    font.pixelSize: Theme.fontCaption
+                                    font.weight: Font.DemiBold
+                                }
+                            }
+                        }
+                    }
+
+                    ListRow {
+                        height: 64
+
+                        Item {
+                            anchors.fill: parent
+
+                            Row {
+                                anchors.left: parent.left
+                                anchors.leftMargin: 16
+                                anchors.verticalCenter: parent.verticalCenter
+                                spacing: 12
+
+                                GlyphBadge {
+                                    glyph: "版"
+                                    tone: "gold"
+                                }
+
+                                Column {
+                                    width: 460
+                                    spacing: 3
+
+                                    Text {
+                                        text: "存储结构"
+                                        color: Theme.textPrimary
+                                        font.family: Theme.fontFamily
+                                        font.pixelSize: Theme.fontBody
+                                    }
+
+                                    Text {
+                                        width: parent.width
+                                        text: backendBridge.schemaVersion() > 0
+                                              ? "SQLite Schema v" + backendBridge.schemaVersion()
+                                                + " · 偏好设置写入 config.json"
+                                              : "存储未就绪 · 偏好设置写入 config.json"
+                                        color: Theme.textSecondary
+                                        font.family: Theme.fontFamily
+                                        font.pixelSize: Theme.fontCaption
+                                        elide: Text.ElideRight
+                                    }
+                                }
+                            }
+
+                            Row {
+                                anchors.right: parent.right
+                                anchors.rightMargin: 18
+                                anchors.verticalCenter: parent.verticalCenter
+                                spacing: 6
+
+                                Rectangle {
+                                    width: 6
+                                    height: 6
+                                    radius: 3
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    color: Theme.gold
+                                }
+
+                                Text {
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    text: "自动保存"
+                                    color: Theme.textPrimary
+                                    font.family: Theme.fontFamily
+                                    font.pixelSize: Theme.fontCaption
+                                    font.weight: Font.DemiBold
+                                }
+                            }
+                        }
+                    }
                 }
 
                 // 隐藏入口：不显眼的小字，点开后需要输入密码
                 Item {
                     width: parent.width
-                    height: 30
+                    height: 46
 
                     Text {
                         anchors.right: parent.right
+                        anchors.rightMargin: 2
                         anchors.verticalCenter: parent.verticalCenter
-                        text: "开发者选项"
-                        color: Theme.withAlpha(Theme.textTertiary, 0.55)
+                        text: "高级设置"
+                        color: Theme.withAlpha(Theme.textTertiary,
+                                              devMouse.containsMouse ? 0.95 : 0.55)
                         font.family: Theme.fontFamily
                         font.pixelSize: 10
 
+                        Behavior on color {
+                            ColorAnimation {
+                                duration: Theme.durationFast
+                                easing.type: Easing.OutCubic
+                            }
+                        }
+
                         MouseArea {
+                            id: devMouse
                             anchors.fill: parent
-                            anchors.margins: -8
+                            anchors.margins: -10
                             hoverEnabled: true
                             cursorShape: Qt.PointingHandCursor
                             onClicked: page.openDeveloperConsole()
@@ -386,14 +557,23 @@ Item {
 
                 Item {
                     width: parent.width
-                    height: 16
+                    height: 12
                 }
             }
         }
     }
 
+    // 复制路径用的隐藏输入框：QML 没有直接写系统剪贴板的接口，沿用 TextEdit 选择复制
+    TextEdit {
+        id: pathClipboard
+        width: 1
+        height: 1
+        opacity: 0
+        text: backendBridge.databasePath
+    }
+
     // ─────────────────────────────────────────────────────────────
-    // 开发者验证：320 宽 iOS 弹窗
+    // 抽签控制台（高级设置）验证
     // ─────────────────────────────────────────────────────────────
     Dialog {
         id: developerDialog
@@ -401,97 +581,148 @@ Item {
         parent: Overlay.overlay
         anchors.centerIn: parent
         modal: true
-        width: 320
-        // 固定高度：弹窗里不随输入状态跳动，和 iOS 警示框一致
-        height: 237
+        width: 360
         padding: 0
 
         background: Rectangle {
             radius: Theme.radiusDialog
             color: Theme.surface
             border.width: 1
-            border.color: Theme.hairline
+            border.color: Theme.withAlpha(Theme.gold, 0.38)
         }
 
         contentItem: Column {
-            width: 320
+            width: 360
 
             Item {
                 width: parent.width
-                height: 190
+                height: 20
 
-                Column {
-                    id: dialogBody
+                Rectangle {
+                    anchors.centerIn: parent
+                    width: 36
+                    height: 4
+                    radius: 2
+                    gradient: Theme.goldGradient
+                }
+            }
 
-                    anchors.fill: parent
-                    anchors.leftMargin: 20
-                    anchors.rightMargin: 20
-                    anchors.topMargin: 22
-                    anchors.bottomMargin: 14
-                    spacing: 10
+            Item {
+                width: parent.width
+                height: 44
+
+                Rectangle {
+                    anchors.centerIn: parent
+                    width: 42
+                    height: 42
+                    radius: 21
+                    color: Theme.ink
+                    border.width: 1
+                    border.color: Theme.withAlpha(Theme.goldBright, 0.55)
 
                     Text {
-                        width: parent.width
-                        horizontalAlignment: Text.AlignHCenter
-                        text: "开发者验证"
-                        color: Theme.textPrimary
+                        anchors.centerIn: parent
+                        text: "签"
+                        color: Theme.goldBright
                         font.family: Theme.fontFamily
                         font.pixelSize: 17
-                        font.weight: Font.DemiBold
-                    }
-
-                    Text {
-                        width: parent.width
-                        horizontalAlignment: Text.AlignHCenter
-                        text: "输入密码后进入权重控制台"
-                        color: Theme.textSecondary
-                        font.family: Theme.fontFamily
-                        font.pixelSize: Theme.fontCaption
-                    }
-
-                    // 自定义密码框：浅灰圆角底，靠大字号与字距把系统圆点撑开
-                    TextField {
-                        id: passwordField
-
-                        width: parent.width
-                        height: 48
-                        leftPadding: 14
-                        rightPadding: 14
-                        horizontalAlignment: TextInput.AlignHCenter
-                        placeholderText: "密码"
-                        placeholderTextColor: Theme.textTertiary
-                        echoMode: TextInput.Password
-                        passwordCharacter: "●"
-                        selectByMouse: true
-                        color: Theme.textPrimary
-                        font.family: Theme.fontFamily
-                        font.pixelSize: 21
-                        font.letterSpacing: 6
-                        maximumLength: 64
-
-                        background: Rectangle {
-                            radius: 12
-                            color: Theme.fill
-                            border.width: passwordField.activeFocus ? 1 : 0
-                            border.color: Theme.primary
-                        }
-
-                        onAccepted: page.confirmDeveloperPassword()
-                    }
-
-                    Text {
-                        width: parent.width
-                        height: 16
-                        visible: page.developerError.length > 0
-                        text: page.developerError
-                        horizontalAlignment: Text.AlignHCenter
-                        color: Theme.danger
-                        font.family: Theme.fontFamily
-                        font.pixelSize: Theme.fontCaption
-                        elide: Text.ElideRight
+                        font.weight: Font.Bold
                     }
                 }
             }
+
+            Item { width: 1; height: 10 }
+
+            Text {
+                x: 24
+                width: parent.width - 48
+                horizontalAlignment: Text.AlignHCenter
+                text: "进入抽签控制台"
+                color: Theme.textPrimary
+                font.family: Theme.fontFamily
+                font.pixelSize: 17
+                font.weight: Font.DemiBold
+            }
+
+            Item { width: 1; height: 6 }
+
+            Text {
+                x: 24
+                width: parent.width - 48
+                horizontalAlignment: Text.AlignHCenter
+                text: "输入密码后进入高级设置"
+                color: Theme.textSecondary
+                font.family: Theme.fontFamily
+                font.pixelSize: Theme.fontCaption
+            }
+
+            Item { width: 1; height: 14 }
+
+            Text {
+                x: 24
+                width: parent.width - 48
+                text: "访问密码"
+                color: Theme.textTertiary
+                font.family: Theme.fontFamily
+                font.pixelSize: 10
+            }
+
+            Item { width: 1; height: 5 }
+
+            TextField {
+                id: passwordField
+
+                x: 24
+                width: parent.width - 48
+                height: 46
+                leftPadding: 14
+                rightPadding: 14
+                horizontalAlignment: TextInput.AlignHCenter
+                placeholderText: "密码"
+                placeholderTextColor: Theme.textTertiary
+                echoMode: TextInput.Password
+                passwordCharacter: "●"
+                selectByMouse: true
+                color: Theme.textPrimary
+                font.family: Theme.fontFamily
+                font.pixelSize: 20
+                font.letterSpacing: 6
+                maximumLength: 64
+
+                background: Rectangle {
+                    radius: 12
+                    color: Theme.fill
+                    border.width: passwordField.activeFocus ? 1.5 : 1
+                    border.color: passwordField.activeFocus ? Theme.primary : Theme.border
+                }
+
+                onAccepted: page.confirmDeveloperPassword()
+                onTextEdited: {
+                    if (page.developerError.length > 0)
+                        page.developerError = ""
+                }
+            }
+
+            Item { width: 1; height: 6 }
+
+            Item {
+                width: parent.width
+                height: 18
+
+                Text {
+                    anchors.centerIn: parent
+                    width: parent.width - 48
+                    horizontalAlignment: Text.AlignHCenter
+                    visible: page.developerError.length > 0
+                    text: page.developerError
+                    color: Theme.danger
+                    font.family: Theme.fontFamily
+                    font.pixelSize: Theme.fontCaption
+                    elide: Text.ElideRight
+                }
+            }
+
+            Item { width: 1; height: 8 }
 
             Rectangle {
                 width: parent.width
@@ -501,7 +732,7 @@ Item {
 
             Row {
                 width: parent.width
-                height: 46
+                height: 50
 
                 AlertButton {
                     width: parent.width / 2
@@ -512,7 +743,8 @@ Item {
 
                 Rectangle {
                     width: 1
-                    height: parent.height
+                    height: 28
+                    anchors.verticalCenter: parent.verticalCenter
                     color: Theme.separator
                 }
 
@@ -528,66 +760,6 @@ Item {
     }
 
     // ─────────────────────────────────────────────────────────────
-    // 轻量 Toast
-    // ─────────────────────────────────────────────────────────────
-    Rectangle {
-        id: toast
-
-        property string message: ""
-
-        anchors.horizontalCenter: parent.horizontalCenter
-        anchors.bottom: parent.bottom
-        anchors.bottomMargin: 28
-        width: Math.min(page.width - 48, toastText.implicitWidth + 40)
-        height: 40
-        radius: 20
-        color: Theme.withAlpha(Theme.maskBase, 0.9)
-        opacity: 0.0
-        visible: opacity > 0
-        z: 100
-
-        Text {
-            id: toastText
-            anchors.centerIn: parent
-            width: Math.min(implicitWidth, page.width - 96)
-            text: toast.message
-            color: Theme.white
-            horizontalAlignment: Text.AlignHCenter
-            elide: Text.ElideRight
-            font.family: Theme.fontFamily
-            font.pixelSize: Theme.fontCaption
-            font.weight: Font.DemiBold
-        }
-
-        function show(text) {
-            message = text
-            toastAnimation.restart()
-        }
-
-        SequentialAnimation {
-            id: toastAnimation
-
-            NumberAnimation {
-                target: toast
-                property: "opacity"
-                to: 1.0
-                duration: 160
-                easing.type: Easing.OutCubic
-            }
-
-            PauseAnimation { duration: 1600 }
-
-            NumberAnimation {
-                target: toast
-                property: "opacity"
-                to: 0.0
-                duration: 260
-                easing.type: Easing.OutCubic
-            }
-        }
-    }
-
-    // ─────────────────────────────────────────────────────────────
     // 恢复确认
     // ─────────────────────────────────────────────────────────────
     Dialog {
@@ -596,53 +768,84 @@ Item {
         parent: Overlay.overlay
         anchors.centerIn: parent
         modal: true
-        width: 340
-        height: 203
+        width: 360
         padding: 0
 
         background: Rectangle {
             radius: Theme.radiusDialog
             color: Theme.surface
             border.width: 1
-            border.color: Theme.hairline
+            border.color: Theme.withAlpha(Theme.gold, 0.38)
         }
 
         contentItem: Column {
-            width: 340
+            width: 360
 
             Item {
                 width: parent.width
-                height: 156
+                height: 20
 
-                Column {
-                    anchors.fill: parent
-                    anchors.leftMargin: 20
-                    anchors.rightMargin: 20
-                    anchors.topMargin: 24
-                    anchors.bottomMargin: 16
-                    spacing: 10
+                Rectangle {
+                    anchors.centerIn: parent
+                    width: 36
+                    height: 4
+                    radius: 2
+                    gradient: Theme.goldGradient
+                }
+            }
+
+            Item {
+                width: parent.width
+                height: 44
+
+                Rectangle {
+                    anchors.centerIn: parent
+                    width: 42
+                    height: 42
+                    radius: 21
+                    color: Theme.primarySoft
+                    border.width: 1
+                    border.color: Theme.withAlpha(Theme.primary, 0.25)
 
                     Text {
-                        width: parent.width
-                        horizontalAlignment: Text.AlignHCenter
-                        text: "恢复这份备份？"
-                        color: Theme.textPrimary
+                        anchors.centerIn: parent
+                        text: "复"
+                        color: Theme.primary
                         font.family: Theme.fontFamily
-                        font.pixelSize: 17
-                        font.weight: Font.DemiBold
-                    }
-
-                    Text {
-                        width: parent.width
-                        horizontalAlignment: Text.AlignHCenter
-                        text: "当前的名单、历史与设置会被整份覆盖。"
-                        color: Theme.textSecondary
-                        font.family: Theme.fontFamily
-                        font.pixelSize: Theme.fontCaption
-                        wrapMode: Text.WordWrap
+                        font.pixelSize: 16
+                        font.weight: Font.Bold
                     }
                 }
             }
+
+            Item { width: 1; height: 10 }
+
+            Text {
+                x: 24
+                width: parent.width - 48
+                horizontalAlignment: Text.AlignHCenter
+                text: "恢复这份备份？"
+                color: Theme.textPrimary
+                font.family: Theme.fontFamily
+                font.pixelSize: 17
+                font.weight: Font.DemiBold
+            }
+
+            Item { width: 1; height: 8 }
+
+            Text {
+                x: 24
+                width: parent.width - 48
+                horizontalAlignment: Text.AlignHCenter
+                text: "当前的名单、历史与设置会被覆盖；data.db 仅还原业务数据。"
+                color: Theme.textSecondary
+                font.family: Theme.fontFamily
+                font.pixelSize: Theme.fontCaption
+                wrapMode: Text.WordWrap
+                lineHeight: 1.4
+            }
+
+            Item { width: 1; height: 18 }
 
             Rectangle {
                 width: parent.width
@@ -652,7 +855,7 @@ Item {
 
             Row {
                 width: parent.width
-                height: 46
+                height: 50
 
                 AlertButton {
                     width: parent.width / 2
@@ -663,7 +866,8 @@ Item {
 
                 Rectangle {
                     width: 1
-                    height: parent.height
+                    height: 28
+                    anchors.verticalCenter: parent.verticalCenter
                     color: Theme.separator
                 }
 
@@ -696,55 +900,84 @@ Item {
         parent: Overlay.overlay
         anchors.centerIn: parent
         modal: true
-        width: 340
-        height: 224
+        width: 380
         padding: 0
 
         background: Rectangle {
             radius: Theme.radiusDialog
             color: Theme.surface
             border.width: 1
-            border.color: Theme.hairline
+            border.color: Theme.withAlpha(Theme.gold, 0.38)
         }
 
         contentItem: Column {
-            width: 340
+            width: 380
 
             Item {
                 width: parent.width
-                height: 177
+                height: 20
 
-                Column {
-                    anchors.fill: parent
-                    anchors.leftMargin: 20
-                    anchors.rightMargin: 20
-                    anchors.topMargin: 22
-                    anchors.bottomMargin: 14
-                    spacing: 10
+                Rectangle {
+                    anchors.centerIn: parent
+                    width: 36
+                    height: 4
+                    radius: 2
+                    gradient: Theme.goldGradient
+                }
+            }
+
+            Item {
+                width: parent.width
+                height: 44
+
+                Rectangle {
+                    anchors.centerIn: parent
+                    width: 42
+                    height: 42
+                    radius: 21
+                    color: Theme.dangerSoft
+                    border.width: 1
+                    border.color: Theme.withAlpha(Theme.cinnabar, 0.25)
 
                     Text {
-                        width: parent.width
-                        horizontalAlignment: Text.AlignHCenter
-                        text: "恢复失败"
-                        color: Theme.textPrimary
+                        anchors.centerIn: parent
+                        text: "!"
+                        color: Theme.cinnabar
                         font.family: Theme.fontFamily
-                        font.pixelSize: 17
-                        font.weight: Font.DemiBold
-                    }
-
-                    Text {
-                        width: parent.width
-                        height: 92
-                        text: page.restoreError
-                        color: Theme.danger
-                        font.family: Theme.fontFamily
-                        font.pixelSize: Theme.fontCaption
-                        horizontalAlignment: Text.AlignHCenter
-                        wrapMode: Text.WordWrap
-                        elide: Text.ElideRight
+                        font.pixelSize: 18
+                        font.weight: Font.Bold
                     }
                 }
             }
+
+            Item { width: 1; height: 10 }
+
+            Text {
+                x: 24
+                width: parent.width - 48
+                horizontalAlignment: Text.AlignHCenter
+                text: "恢复失败"
+                color: Theme.textPrimary
+                font.family: Theme.fontFamily
+                font.pixelSize: 17
+                font.weight: Font.DemiBold
+            }
+
+            Item { width: 1; height: 8 }
+
+            Text {
+                x: 24
+                width: parent.width - 48
+                horizontalAlignment: Text.AlignHCenter
+                text: page.restoreError
+                color: Theme.danger
+                font.family: Theme.fontFamily
+                font.pixelSize: Theme.fontCaption
+                wrapMode: Text.WordWrap
+                lineHeight: 1.45
+            }
+
+            Item { width: 1; height: 18 }
 
             Rectangle {
                 width: parent.width
@@ -754,7 +987,7 @@ Item {
 
             AlertButton {
                 width: parent.width
-                height: 46
+                height: 50
                 label: "知道了"
                 strong: true
                 onClicked: restoreErrorDialog.close()
@@ -771,53 +1004,84 @@ Item {
         parent: Overlay.overlay
         anchors.centerIn: parent
         modal: true
-        width: 340
-        height: 203
+        width: 360
         padding: 0
 
         background: Rectangle {
             radius: Theme.radiusDialog
             color: Theme.surface
             border.width: 1
-            border.color: Theme.hairline
+            border.color: Theme.withAlpha(Theme.gold, 0.38)
         }
 
         contentItem: Column {
-            width: 340
+            width: 360
 
             Item {
                 width: parent.width
-                height: 156
+                height: 20
 
-                Column {
-                    anchors.fill: parent
-                    anchors.leftMargin: 20
-                    anchors.rightMargin: 20
-                    anchors.topMargin: 24
-                    anchors.bottomMargin: 16
-                    spacing: 10
+                Rectangle {
+                    anchors.centerIn: parent
+                    width: 36
+                    height: 4
+                    radius: 2
+                    gradient: Theme.goldGradient
+                }
+            }
+
+            Item {
+                width: parent.width
+                height: 44
+
+                Rectangle {
+                    anchors.centerIn: parent
+                    width: 42
+                    height: 42
+                    radius: 21
+                    color: Theme.dangerSoft
+                    border.width: 1
+                    border.color: Theme.withAlpha(Theme.cinnabar, 0.25)
 
                     Text {
-                        width: parent.width
-                        horizontalAlignment: Text.AlignHCenter
-                        text: "抹除名单与历史？"
-                        color: Theme.textPrimary
+                        anchors.centerIn: parent
+                        text: "抹"
+                        color: Theme.cinnabar
                         font.family: Theme.fontFamily
-                        font.pixelSize: 17
-                        font.weight: Font.DemiBold
-                    }
-
-                    Text {
-                        width: parent.width
-                        horizontalAlignment: Text.AlignHCenter
-                        text: "只清除名单与抽取历史；AI 配置、自定义转盘与偏好设置会保留。"
-                        color: Theme.textSecondary
-                        font.family: Theme.fontFamily
-                        font.pixelSize: Theme.fontCaption
-                        wrapMode: Text.WordWrap
+                        font.pixelSize: 16
+                        font.weight: Font.Bold
                     }
                 }
             }
+
+            Item { width: 1; height: 10 }
+
+            Text {
+                x: 24
+                width: parent.width - 48
+                horizontalAlignment: Text.AlignHCenter
+                text: "抹除名单与历史？"
+                color: Theme.textPrimary
+                font.family: Theme.fontFamily
+                font.pixelSize: 17
+                font.weight: Font.DemiBold
+            }
+
+            Item { width: 1; height: 8 }
+
+            Text {
+                x: 24
+                width: parent.width - 48
+                horizontalAlignment: Text.AlignHCenter
+                text: "只清除名单、历史与防连抽状态；自定义转盘与偏好设置会保留。"
+                color: Theme.textSecondary
+                font.family: Theme.fontFamily
+                font.pixelSize: Theme.fontCaption
+                wrapMode: Text.WordWrap
+                lineHeight: 1.4
+            }
+
+            Item { width: 1; height: 18 }
 
             Rectangle {
                 width: parent.width
@@ -827,7 +1091,7 @@ Item {
 
             Row {
                 width: parent.width
-                height: 46
+                height: 50
 
                 AlertButton {
                     width: parent.width / 2
@@ -838,7 +1102,8 @@ Item {
 
                 Rectangle {
                     width: 1
-                    height: parent.height
+                    height: 28
+                    anchors.verticalCenter: parent.verticalCenter
                     color: Theme.separator
                 }
 
@@ -850,7 +1115,7 @@ Item {
                     onClicked: {
                         backendBridge.clearAllData()
                         clearDialog.close()
-                        page.showToast("记录已抹除")
+                        page.showToast("名单、历史与防连抽状态已清除")
                     }
                 }
             }
@@ -858,90 +1123,219 @@ Item {
     }
 
     // ─────────────────────────────────────────────────────────────
-    // 分组标题
+    // 轻量 Toast
     // ─────────────────────────────────────────────────────────────
-    component GroupLabel: Text {
-        width: parent ? parent.width : 0
-        leftPadding: 4
-        topPadding: 8
-        bottomPadding: 7
-        color: Theme.textTertiary
-        font.family: Theme.fontFamily
-        font.pixelSize: Theme.fontCaption
-    }
+    Rectangle {
+        id: toast
 
-    // ─────────────────────────────────────────────────────────────
-    // 输入行：左侧标题，右侧浅灰圆角输入框
-    // ─────────────────────────────────────────────────────────────
-    component FieldRow: Item {
-        id: row
+        property string message: ""
 
-        width: parent ? parent.width : 0
-        height: 60
-
-        property string label: ""
-        property string placeholder: ""
-        property bool password: false
-        property bool smallFont: false
-        property int maximumLength: 256
-        property alias text: fieldInput.text
+        anchors.horizontalCenter: parent.horizontalCenter
+        anchors.bottom: parent.bottom
+        anchors.bottomMargin: 28
+        width: Math.min(page.width - 48, toastText.implicitWidth + 44)
+        height: 40
+        radius: 20
+        color: Theme.ink
+        border.width: 1
+        border.color: Theme.withAlpha(Theme.gold, 0.55)
+        opacity: 0.0
+        visible: opacity > 0
+        z: 100
 
         Text {
-            anchors.left: parent.left
-            anchors.leftMargin: Theme.cardPadding
-            anchors.verticalCenter: parent.verticalCenter
-            text: row.label
-            color: Theme.textPrimary
+            id: toastText
+            anchors.centerIn: parent
+            width: Math.min(implicitWidth, page.width - 96)
+            text: toast.message
+            color: Theme.onHero
+            horizontalAlignment: Text.AlignHCenter
+            elide: Text.ElideRight
             font.family: Theme.fontFamily
-            font.pixelSize: Theme.fontBody
+            font.pixelSize: Theme.fontCaption
+            font.weight: Font.DemiBold
         }
 
-        TextField {
-            id: fieldInput
+        function show(text) {
+            message = text
+            toastAnimation.restart()
+        }
 
-            anchors.right: parent.right
-            anchors.rightMargin: 12
-            anchors.verticalCenter: parent.verticalCenter
-            width: Math.min(300, Math.max(120, row.width * 0.56))
-            height: 38
-            leftPadding: 12
-            rightPadding: 12
-            placeholderText: row.placeholder
-            placeholderTextColor: Theme.textTertiary
-            color: Theme.textPrimary
-            font.family: Theme.fontFamily
-            font.pixelSize: row.smallFont ? Theme.fontCaption : Theme.fontBody
-            horizontalAlignment: TextInput.AlignRight
-            selectByMouse: true
-            echoMode: row.password ? TextInput.Password : TextInput.Normal
-            maximumLength: row.maximumLength
+        SequentialAnimation {
+            id: toastAnimation
 
-            background: Rectangle {
-                radius: 10
-                color: Theme.fill
+            NumberAnimation {
+                target: toast
+                property: "opacity"
+                to: 1.0
+                duration: 160
+                easing.type: Easing.OutCubic
+            }
+
+            PauseAnimation { duration: 1700 }
+
+            NumberAnimation {
+                target: toast
+                property: "opacity"
+                to: 0.0
+                duration: 260
+                easing.type: Easing.OutCubic
             }
         }
     }
 
     // ─────────────────────────────────────────────────────────────
-    // 操作行：标题 + 右侧文字按钮
+    // 局部组件
     // ─────────────────────────────────────────────────────────────
+    component SectionLabel: Item {
+        id: section
+
+        property string label: ""
+        property int topPadding: 0
+
+        width: parent ? parent.width : 0
+        height: section.topPadding + 28
+
+        Rectangle {
+            x: 4
+            y: section.topPadding + 10
+            width: 3
+            height: 12
+            radius: 1.5
+            color: Theme.gold
+        }
+
+        // 注意：Text 自 Qt 6.8 起自带 topPadding，必须经 section 限定，否则会被影子属性吃掉
+        Text {
+            x: 14
+            y: section.topPadding + 6
+            text: section.label
+            color: Theme.textSecondary
+            font.family: Theme.fontFamily
+            font.pixelSize: Theme.fontCaption
+            font.weight: Font.DemiBold
+            font.letterSpacing: 0.6
+        }
+    }
+
+    component GlyphBadge: Rectangle {
+        id: badge
+
+        property string glyph: ""
+        property string tone: "primary"
+
+        width: 32
+        height: 32
+        radius: 10
+        color: tone === "gold" ? Theme.goldSoft
+             : tone === "danger" ? Theme.dangerSoft
+             : Theme.primarySoft
+        border.width: 1
+        border.color: tone === "gold" ? Theme.withAlpha(Theme.gold, 0.35)
+                    : tone === "danger" ? Theme.withAlpha(Theme.cinnabar, 0.22)
+                    : Theme.withAlpha(Theme.primary, 0.16)
+
+        Text {
+            anchors.centerIn: parent
+            text: badge.glyph
+            color: badge.tone === "danger" ? Theme.danger
+                 : badge.tone === "gold" ? Theme.textPrimary
+                 : Theme.primary
+            font.family: Theme.fontFamily
+            font.pixelSize: 14
+            font.weight: Font.DemiBold
+        }
+    }
+
+    component ToggleRow: Item {
+        id: row
+
+        property string glyph: ""
+        property string tone: "primary"
+        property string title: ""
+        property string subtitle: ""
+        property bool checked: false
+        signal toggled(bool value)
+
+        width: parent ? parent.width : 0
+        height: 64
+
+        GlyphBadge {
+            id: badge
+            glyph: row.glyph
+            tone: row.tone
+            anchors.left: parent.left
+            anchors.leftMargin: 16
+            anchors.verticalCenter: parent.verticalCenter
+        }
+
+        Column {
+            anchors.left: badge.right
+            anchors.leftMargin: 12
+            anchors.right: switchControl.left
+            anchors.rightMargin: 12
+            anchors.verticalCenter: parent.verticalCenter
+            spacing: 3
+
+            Text {
+                width: parent.width
+                text: row.title
+                color: Theme.textPrimary
+                font.family: Theme.fontFamily
+                font.pixelSize: Theme.fontBody
+                elide: Text.ElideRight
+            }
+
+            Text {
+                width: parent.width
+                text: row.subtitle
+                color: Theme.textSecondary
+                font.family: Theme.fontFamily
+                font.pixelSize: Theme.fontCaption
+                elide: Text.ElideRight
+            }
+        }
+
+        IosSwitch {
+            id: switchControl
+            anchors.right: parent.right
+            anchors.rightMargin: 18
+            anchors.verticalCenter: parent.verticalCenter
+            checked: row.checked
+            onToggled: function(value) {
+                row.toggled(value)
+            }
+        }
+    }
+
+    // 操作行：图标 + 标题/说明 + 右侧文字按钮；保留原有 title/subtitle/actionLabel/destructive/triggered
     component ActionRow: Item {
         id: row
 
-        width: parent ? parent.width : 0
-        height: 62
-
+        property string glyph: ""
+        property string tone: "primary"
         property string title: ""
         property string subtitle: ""
         property string actionLabel: ""
         property bool destructive: false
         signal triggered()
 
-        Column {
+        width: parent ? parent.width : 0
+        height: 66
+
+        GlyphBadge {
+            id: badge
+            glyph: row.glyph
+            tone: row.tone
             anchors.left: parent.left
-            anchors.leftMargin: Theme.cardPadding
-            anchors.right: linkText.left
+            anchors.leftMargin: 16
+            anchors.verticalCenter: parent.verticalCenter
+        }
+
+        Column {
+            anchors.left: badge.right
+            anchors.leftMargin: 12
+            anchors.right: actionText.left
             anchors.rightMargin: 12
             anchors.verticalCenter: parent.verticalCenter
             spacing: 3
@@ -966,20 +1360,27 @@ Item {
         }
 
         Text {
-            id: linkText
+            id: actionText
 
             anchors.right: parent.right
-            anchors.rightMargin: Theme.cardPadding
+            anchors.rightMargin: 18
             anchors.verticalCenter: parent.verticalCenter
             text: row.actionLabel
             color: row.destructive ? Theme.danger : Theme.primary
             font.family: Theme.fontFamily
             font.pixelSize: Theme.fontBody
+            font.weight: Font.DemiBold
             opacity: rowMouse.pressed ? 0.55 : 1.0
 
-            // 透明度只服务按压反馈，没有别的绑定读中间值 → 渲染线程 Animator
             Behavior on opacity {
                 OpacityAnimator {
+                    duration: Theme.durationFast
+                    easing.type: Easing.OutCubic
+                }
+            }
+
+            Behavior on color {
+                ColorAnimation {
                     duration: Theme.durationFast
                     easing.type: Easing.OutCubic
                 }
@@ -996,18 +1397,15 @@ Item {
         }
     }
 
-    // ─────────────────────────────────────────────────────────────
-    // 主按钮：品牌渐变、14px 圆角、按下回弹
-    // ─────────────────────────────────────────────────────────────
-    component MainButton: Item {
+    component CopyButton: Item {
         id: button
 
-        property string label: ""
         signal clicked()
 
+        width: 88
+        height: 32
         scale: mouse.pressed ? 0.96 : 1.0
 
-        // 按压回弹只影响观感 → 渲染线程 Animator
         Behavior on scale {
             ScaleAnimator {
                 duration: Theme.durationFast
@@ -1017,24 +1415,39 @@ Item {
 
         Rectangle {
             anchors.fill: parent
-            radius: Theme.radiusButton
-            gradient: Theme.primaryGradient
+            radius: 10
+            color: mouse.containsMouse ? Theme.primarySoft : Theme.surfaceAlt
             border.width: 1
-            border.color: Theme.withAlpha(Theme.white, 0.18)
+            border.color: mouse.containsMouse
+                          ? Theme.withAlpha(Theme.primary, 0.30)
+                          : Theme.border
+
+            Behavior on color {
+                ColorAnimation {
+                    duration: Theme.durationFast
+                    easing.type: Easing.OutCubic
+                }
+            }
+
+            Behavior on border.color {
+                ColorAnimation {
+                    duration: Theme.durationFast
+                    easing.type: Easing.OutCubic
+                }
+            }
         }
 
         Text {
             anchors.centerIn: parent
-            text: button.label
-            color: Theme.white
+            text: "复制路径"
+            color: Theme.primary
             font.family: Theme.fontFamily
-            font.pixelSize: Theme.fontH2
+            font.pixelSize: Theme.fontMicro
             font.weight: Font.DemiBold
         }
 
         MouseArea {
             id: mouse
-
             anchors.fill: parent
             hoverEnabled: true
             cursorShape: Qt.PointingHandCursor
@@ -1042,9 +1455,7 @@ Item {
         }
     }
 
-    // ─────────────────────────────────────────────────────────────
-    // 弹窗按钮：iOS 警示框里的左右并排文字按钮
-    // ─────────────────────────────────────────────────────────────
+    // 弹窗按钮：左右并排文字按钮（保留原有 label/strong/destructive/clicked）
     component AlertButton: Item {
         id: button
 
@@ -1053,7 +1464,6 @@ Item {
         property bool destructive: false
         signal clicked()
 
-        // 主操作与危险操作按下时轻微回弹；取消不缩放，避免整行一起抖
         scale: (button.strong || button.destructive) && mouse.pressed ? 0.96 : 1.0
 
         Behavior on scale {

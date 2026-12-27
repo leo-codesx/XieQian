@@ -3,8 +3,9 @@ import QtQuick
 import ".."
 
 /*!
-    主按钮：品牌渐变、按下缩放到 0.96，支持 loading（禁用 + 指示器）与 disabled 态。
-    不再叠加投影滤镜，靠 1px 浅描边与纯色渐变本体保持层次。
+    主按钮（墨玉金签）：青玉渐变 + 鎏金细边 + 顶部玻璃高光 + 柔和金晕。
+    保留 text / loading / clicked 与 208×Theme.buttonHeight 的默认尺寸；
+    按下缩放到 0.96，loading 时禁用并显示旋转指示器。
 */
 Item {
     id: button
@@ -18,7 +19,7 @@ Item {
     height: Theme.buttonHeight
     enabled: !loading
     opacity: enabled ? 1.0 : 0.45
-    scale: mouse.pressed && enabled ? 0.96 : 1.0
+    scale: mouse.pressed && enabled ? 0.96 : (mouse.containsMouse && enabled ? 1.015 : 1.0)
 
     // 禁用/loading 的整体变暗（1.0 ↔ 0.45）保留 NumberAnimation：跨度大，
     // 请求快速失败会让 loading 中断，Animator 只在结束时写属性会造成可见跳变
@@ -37,6 +38,24 @@ Item {
         }
     }
 
+    // 外圈金晕：悬停时亮一档，1px 描边即可有微光感
+    Rectangle {
+        anchors.fill: parent
+        anchors.margins: -3
+        radius: Theme.radiusButton + 3
+        color: Theme.transparent
+        border.width: 1
+        border.color: Theme.withAlpha(Theme.goldBright, 0.42)
+        opacity: mouse.containsMouse && button.enabled ? 1.0 : 0.30
+
+        Behavior on opacity {
+            OpacityAnimator {
+                duration: Theme.durationFast
+                easing.type: Easing.OutCubic
+            }
+        }
+    }
+
     Rectangle {
         id: body
 
@@ -44,7 +63,20 @@ Item {
         radius: Theme.radiusButton
         gradient: Theme.primaryGradient
         border.width: 1
-        border.color: Theme.withAlpha(Theme.white, 0.18)
+        border.color: Theme.withAlpha(Theme.goldBright, 0.62)
+    }
+
+    // 顶部玻璃高光：一次线性渐变，不新增合成层
+    Rectangle {
+        anchors.fill: body
+        radius: body.radius
+        gradient: Gradient {
+            orientation: Gradient.Vertical
+            GradientStop { position: 0.0; color: Qt.rgba(1, 1, 1, 0.22) }
+            GradientStop { position: 0.42; color: Qt.rgba(1, 1, 1, 0.04) }
+            GradientStop { position: 0.55; color: Qt.rgba(1, 1, 1, 0.0) }
+            GradientStop { position: 1.0; color: Qt.rgba(0, 0, 0, 0.10) }
+        }
     }
 
     Rectangle {
@@ -66,9 +98,9 @@ Item {
         anchors.fill: body
         radius: body.radius
         color: Theme.black
-        opacity: mouse.pressed ? 0.06 : 0.0
+        opacity: mouse.pressed ? 0.08 : 0.0
 
-        // 按压底色：跨度仅 0.06 alpha，中断跳变不可见
+        // 按压底色：跨度仅 0.08 alpha，中断跳变不可见
         Behavior on opacity {
             OpacityAnimator {
                 duration: Theme.durationFast
@@ -88,7 +120,7 @@ Item {
         onPaint: {
             var ctx = getContext("2d")
             ctx.clearRect(0, 0, width, height)
-            ctx.strokeStyle = Theme.white
+            ctx.strokeStyle = Theme.onHero
             ctx.lineWidth = 2
             ctx.lineCap = "round"
             ctx.beginPath()
@@ -105,15 +137,40 @@ Item {
         }
     }
 
-    Text {
+    // 小型金菱装饰 + 文字；loading 时只留指示器
+    Item {
+        id: labelRow
+
         anchors.centerIn: parent
+        width: labelText.implicitWidth + 14
+        height: labelText.implicitHeight
         visible: !button.loading
-        text: button.text
-        color: Theme.white
-        font.family: Theme.fontFamily
-        font.pixelSize: 15
-        font.weight: Font.DemiBold
-        font.letterSpacing: 1.2
+
+        Rectangle {
+            id: labelDiamond
+
+            width: 6
+            height: 6
+            radius: 1
+            rotation: 45
+            anchors.left: parent.left
+            anchors.verticalCenter: parent.verticalCenter
+            color: Theme.goldBright
+        }
+
+        Text {
+            id: labelText
+
+            anchors.left: labelDiamond.right
+            anchors.leftMargin: 8
+            anchors.verticalCenter: parent.verticalCenter
+            text: button.text
+            color: Theme.onHero
+            font.family: Theme.fontFamily
+            font.pixelSize: 15
+            font.weight: Theme.weightDemiBold
+            font.letterSpacing: 1.2
+        }
     }
 
     MouseArea {

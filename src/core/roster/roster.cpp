@@ -1,9 +1,7 @@
 #include "xieqian/core/roster/roster.h"
 
 #include <algorithm>
-#include <cmath>
 #include <iterator>
-#include <limits>
 #include <utility>
 
 namespace xieqian::core {
@@ -35,13 +33,14 @@ void Roster::setEnabled(std::size_t index, bool enabled)
     participants_[index].enabled = enabled;
 }
 
-void Roster::setWeight(std::size_t index, double weight)
+void Roster::setWeight(std::size_t index, Weight weight)
 {
     if (index >= participants_.size()) {
         return;
     }
-    // 负值 / NaN / Inf 一律落 0：数据层先挡住非法权重，后续公式与采样不必再猜。
-    participants_[index].weight = std::isfinite(weight) ? std::max(0.0, weight) : 0.0;
+    // 数据层先挡住非法权重：负值落 0（加权抽奖跳过），超过上限夹到 kMaxWeightMilli。
+    // 0 是合法值（表示加权模式下排除该参与者），因此下限是 0 而不是 kMinWeightMilli。
+    participants_[index].weight = std::clamp<Weight>(weight, Weight{0}, kMaxWeightMilli);
 }
 
 bool Roster::removeAt(std::size_t index)
@@ -57,45 +56,6 @@ bool Roster::removeAt(std::size_t index)
 std::string participantId(const Participant &participant)
 {
     return participant.studentId.empty() ? participant.name : participant.studentId;
-}
-
-double dynamicWeight(const Participant &participant)
-{
-    const double base =
-        std::isfinite(participant.weight) ? std::max(0.0, participant.weight) : 0.0;
-    const double decay = std::exp(-static_cast<double>(participant.drawCount) / 3.0);
-    const double streakFactor = std::max(0.1, 1.0 - static_cast<double>(participant.streak) * 0.2);
-    const double weight = base * decay * streakFactor;
-    // 极端 drawCount/streak 下乘法可能溢出为 Inf，或出现 0 * Inf 的 NaN；
-    // 对外只返回有限非负值，否则总和变成 NaN 会让轮盘采样整轮退回等概率。
-    return std::isfinite(weight) ? std::max(0.0, weight) : 0.0;
-}
-
-void Roster::recordWins(const std::vector<std::string> &winnerIds)
-{
-    for (Participant &participant : participants_) {
-        const bool won = std::find(winnerIds.begin(), winnerIds.end(), participantId(participant)) !=
-                         winnerIds.end();
-        if (won) {
-            // 防御 signed overflow（UB）：到顶后保持不动，不让累加溢出成为未定义行为。
-            if (participant.drawCount < std::numeric_limits<int>::max()) {
-                ++participant.drawCount;
-            }
-            if (participant.streak < std::numeric_limits<int>::max()) {
-                ++participant.streak;
-            }
-        } else {
-            participant.streak = 0;
-        }
-    }
-}
-
-void Roster::resetDrawStats()
-{
-    for (Participant &participant : participants_) {
-        participant.drawCount = 0;
-        participant.streak = 0;
-    }
 }
 
 std::size_t Roster::size() const
