@@ -1,19 +1,84 @@
-# 撷签（XieQian）
+<div align="center">
 
-![Windows Build](https://github.com/leo-codesx/XieQian/actions/workflows/build.yml/badge.svg?branch=main)
+<img src="ui/assets/app-icon-512.png" width="108" alt="撷签图标" />
 
-面向教育场景的现代离线抽奖系统，基于 C++20 与 Qt 6 构建，适用于课堂提问、活动抽签与名单管理等场景。
+# 撷签 · XieQian
 
-## 项目简介
+**把名字交给运气，把从容留给课堂**
 
-撷签取“撷取签文”之意。抽奖、名单、历史、祈愿与教学工具全部离线运行，不包含任何 AI 或联网功能。v1.3.0 在「墨玉金签」的信任感之上，升级为 **iOS 现代艺术 / Liquid Glass** 视觉与物理弹簧动效，并新增独立的 **「撷光祈愿」原神式抽卡模式**；同时对渲染、SQLite 写入与启动链路做了系统性优化。
+面向课堂提问、活动抽签、名单管理与课堂祈愿的 Windows 离线抽签工具
+
+[![Windows Build](https://github.com/leo-codesx/XieQian/actions/workflows/build.yml/badge.svg?branch=main)](https://github.com/leo-codesx/XieQian/actions/workflows/build.yml)
+[![Latest Release](https://img.shields.io/github/v/release/leo-codesx/XieQian?color=2f9e8f&label=release)](https://github.com/leo-codesx/XieQian/releases/latest)
+[![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
+Windows 10/11 · x64　|　C++20 · Qt 6.8　|　完全离线　|　当前版本 v1.3.0
+
+[下载最新版本](https://github.com/leo-codesx/XieQian/releases/latest)　·　[更新说明](V1.3.0-更新说明.md)　·　[问题反馈](https://github.com/leo-codesx/XieQian/issues)
+
+</div>
+
+---
+
+## 界面预览
+
+| 首页 · 签运舞台 | 签运结果贺卡 |
+| :---: | :---: |
+| ![首页 · 签运舞台](docs/screenshots/home.png) | ![签运结果贺卡](docs/screenshots/result-card.png) |
+| **名单管理** | **历史记录** |
+| ![名单管理](docs/screenshots/roster.png) | ![历史记录](docs/screenshots/history.png) |
+| **设置与数据** | **关于** |
+| ![设置与数据](docs/screenshots/settings.png) | ![关于](docs/screenshots/about.png) |
+
+<p align="center"><img src="docs/screenshots/welcome.png" width="520" alt="首次启动欢迎页" /></p>
+
+---
+
+## 撷光祈愿 · 原神式抽卡
+
+> V1.3.0 新增的独立祈愿模式，与转盘 / 名单 / 历史互不干扰。5★ 基础 0.6%、第 74 抽起软保底每抽 +6%、90 抽硬保底；4★ 基础 5.1%、10 抽硬保底；大保底与捕获明光（连歪两次概率触发、三次必触发）独立计数。保底与记录持久化，重启不丢。
+
+| 祈愿主界面 | 十连祈愿（5★） |
+| :---: | :---: |
+| ![祈愿主界面](docs/screenshots/genshin-page.png) | ![十连祈愿（5★）](docs/screenshots/genshin-ten-5star.png) |
+| **流星入场** | **5★ 光柱** |
+| ![流星入场](docs/screenshots/genshin-meteor.png) | ![5★ 光柱](docs/screenshots/genshin-5star-pillar.png) |
+| **5★ 绽放** | **5★ 翻牌** |
+| ![5★ 绽放](docs/screenshots/genshin-5star-boom.png) | ![5★ 翻牌](docs/screenshots/genshin-5star-flip.png) |
+| **5★ 落定** | **捕获明光 · 光环** |
+| ![5★ 落定](docs/screenshots/genshin-5star-final.png) | ![捕获明光 · 光环](docs/screenshots/genshin-radiance-orb.png) |
+| **捕获明光 · 落定** | **十连全 3★** |
+| ![捕获明光 · 落定](docs/screenshots/genshin-radiance-final.png) | ![十连全 3★](docs/screenshots/genshin-ten-all3.png) |
+
+<details>
+<summary>小窗口适配、画质档位与减少动效</summary>
+
+| 祈愿页 · 1000×680 | 十连 · 1000×680 |
+| :---: | :---: |
+| ![祈愿页 · 1000×680](docs/screenshots/genshin-page-compact.png) | ![十连 · 1000×680](docs/screenshots/genshin-ten-compact.png) |
+| **低画质** | **减少动效** |
+| ![低画质](docs/screenshots/genshin-quality-low.png) | ![减少动效](docs/screenshots/genshin-motion-off.png) |
+
+</details>
+
+---
+
+## 页面与工具
+
+| 祈愿设置 | 开发者控制台 |
+| :---: | :---: |
+| ![祈愿设置](docs/screenshots/settings-genshin.png) | ![开发者控制台](docs/screenshots/developer.png) |
+| **教学工具** | **自定义转盘** |
+| ![教学工具](docs/screenshots/tools.png) | ![自定义转盘](docs/screenshots/add.png) |
+
+---
 
 ## 核心特性
 
-- **大转盘抽签**：支持一次抽 1–10 人，等概率、防连抽（NoRepeat）与加权三种策略。转盘扇区宽度与后端抽奖共用同一份整数权重，所见概率即真实概率。
+- **大转盘抽签**：支持一次抽 1–10 人，等概率、防连抽（NoRepeat）与加权三种策略。转盘先定结果再旋转，扇区宽度与后端抽奖共用同一份整数权重，所见概率即真实概率。
 - **概率自洽**：权重以 64 位整数（千分位，`1000 = 1.0`）存储和计算；抽奖先构建前缀和，再用 `lower_bound` 定位随机区间，全程无浮点累加与取模偏差。随机数来自操作系统熵源（`QRandomGenerator::system()`），每次抽样记录随机值、总权重与权重快照/摘要，可追溯、可复现。
 - **策略与事务**：等概率、防连抽、加权实现为可插拔策略对象；一次抽奖的**中奖历史 + 防连抽状态 + 审计字段**在同一个 `BEGIN IMMEDIATE` 事务内提交，失败整体回滚。防连抽的已中签集合持久化在 `round_state` 表中，重启后语义不漂移。
-- **撷光祈愿（原神式抽卡）**：独立于转盘 / 名单 / 历史的祈愿模式。5★ 基础 0.6%、第 74 抽起软保底每抽 +6%、90 抽硬保底；4★ 基础 5.1%、10 抽硬保底；大保底与捕获明光（连歪两次概率触发、三次必触发）独立计数。保底状态与记录持久化在 `genshin_pity` / `genshin_history`，重启不丢；支持单抽、十连快速预览、十连完整逐抽、捕获明光专属演出、跳过、三档画质与减少动效。
+- **撷光祈愿（原神式抽卡）**：独立于转盘 / 名单 / 历史的祈愿模式，含单抽、十连快速预览、十连完整逐抽、捕获明光专属演出、跳过、三档画质与减少动效；保底状态与记录持久化在 `genshin_pity` / `genshin_history`。
 - **名单管理**：CSV / TXT 批量导入（自动识别 UTF-8 / UTF-16 / GBK 等编码）、启用/停用、权重显示与概览、搜索筛选、删除确认；同名同（或缺失）学号自动去重；超大名单使用动态列表缓存。
 - **自定义转盘**：手动创建 2–200 个选项的专属转盘，可持久化切换、右键/长按删除；抽取同样由后端系统随机源完成并写入历史。
 - **历史与审计**：历史记录按时间倒序展示，支持异步加载与清空；每条记录保存策略、随机值、总权重、中奖权重与权重快照（名单超过 1000 人时只存 SHA-256 摘要，避免库体积膨胀），默认保留最近 10000 条。
@@ -33,6 +98,17 @@
 | 测试 | Catch2 v3（core / storage / backend） |
 | 持续集成 | GitHub Actions（windows-latest） |
 | 安装包 | Inno Setup |
+
+## 下载与安装
+
+前往 [Releases](https://github.com/leo-codesx/XieQian/releases/latest) 下载：
+
+| 文件 | 说明 |
+| --- | --- |
+| `XieQian-Setup-1.3.0.exe` | Inno Setup 安装包，可选安装目录与数据存储目录 |
+| `XieQian-Windows.zip` | 免安装便携版，解压后运行 `XieQian.exe` |
+
+系统要求：Windows 10 / 11 x64。
 
 ## 数据与备份说明
 
